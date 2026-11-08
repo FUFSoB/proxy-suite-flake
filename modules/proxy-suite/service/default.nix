@@ -411,6 +411,12 @@ lib.mkMerge [
           allowedTCPPorts = proxyInboundFirewallPorts ++ derived.proxyInboundRuntimeSinglePorts;
           allowedUDPPorts = proxyInboundFirewallUdpPorts ++ derived.proxyInboundRuntimeSinglePorts;
         })
+        # The per-app TUN has no auto_redirect: its system stack hands intercepted TCP to a
+        # listener on the TUN address, so those SYNs reach input on the TUN, and a default-drop
+        # firewall drops them, hanging every wrapped app without an error.
+        (lib.mkIf (cfg.perAppRouting.enable && perAppRoutingTun.enable) {
+          trustedInterfaces = [ perAppRoutingTun.interface ];
+        })
         # Only the NixOS adapter forwards ranges.
         (lib.mkIf
           (proxyInboundsEnabled && cfg.inbounds.openFirewall && derived.proxyInboundRuntimePortRanges != [ ])
