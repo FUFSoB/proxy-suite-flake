@@ -249,7 +249,7 @@ let
         if _proxy_suite_fetch_subscription ${lib.escapeShellArg sub.tag} ${lib.escapeShellArg (mkSubscriptionUrlSource sub)}${mkDeclaredFetchArgs sub}; then
           echo "Updated subscription: ${sub.tag}"
         else
-          FAILED=1
+          _proxy_suite_subscription_fetch_failed ${lib.escapeShellArg sub.tag}
         fi
       fi
     '';
@@ -265,7 +265,7 @@ let
       if _proxy_suite_fetch_subscription "$RUNTIME_SUB_TAG" "$RUNTIME_SUB_SRC"${runtimeFetchArgs} "''${RUNTIME_SUB_FLAGS[@]}"; then
         echo "Updated subscription: $RUNTIME_SUB_TAG"
       else
-        FAILED=1
+        _proxy_suite_subscription_fetch_failed "$RUNTIME_SUB_TAG"
       fi
     done < <(_proxy_suite_runtime_subscriptions)
   '';
