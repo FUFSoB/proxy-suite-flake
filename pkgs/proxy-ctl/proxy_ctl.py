@@ -1452,7 +1452,8 @@ def _status_tray():
 def _status_tab(tab_id=""):
     """A front end's tab as JSON [rows, summary]: how the GUI reads, through pkexec, what only root can."""
     model = _module("proxy_model")
-    tab = next((t for t in model.TABS if t.id == tab_id), None)
+    # Never a declared tab: its commands are the user's, not root's to run.
+    tab = next((t for t in model.TABS if t.id == tab_id and not t.declared), None)
     if tab is None:
         usage(f"status --tab <{'|'.join(t.id for t in model.TABS)}>")
     print(json.dumps(model.load_tab(tab, model._read_states())))

@@ -30,7 +30,7 @@ from textual.widgets import Collapsible, DataTable, Input, Label, OptionList, Ri
 from textual.widgets.option_list import Option
 
 import proxy_model as model
-from proxy_model import CTL, STATE_ICONS, TABS, ctl, filter_rows, _natural, _read_states, _safe
+from proxy_model import STATE_ICONS, TABS, ctl, filter_rows, _natural, _read_states, _safe
 
 REFRESH_SECONDS = 3
 STATUS_STYLES = {"ok": "b ansi_green", "warn": "b ansi_yellow", "bad": "b ansi_red", "": "b"}
@@ -417,6 +417,7 @@ class Form(Dialog):
                 yield Input(
                     value,
                     placeholder=shown,
+                    password=f.secret,
                     type="integer" if f.number else "text",
                     suggester=Completer(choices) if choices else None,
                     id=f"field-{f.name}",
@@ -883,7 +884,7 @@ class ProxyTui(App):
         self.loaded[tab_id] = (states, visible, status, rows, summary)
         self.states, self.status = states, status
         # A read root could do: ! retries runs, not reads, so the way out is the whole TUI under sudo.
-        if model.needs_root(summary.splitlines(), 1):
+        if not self.tabs[tab_id].declared and model.needs_root(summary.splitlines(), 1):
             summary += "\n#: run proxy-tui as root with sudo"
         self.show_status()
         if visible != self.shown:
@@ -1089,7 +1090,7 @@ class ProxyTui(App):
 
         def filled(values):
             if values is not None:
-                self.typed[action.label] = values
+                self.typed[action.label] = {k: v for k, v in values.items() if k not in {f.name for f in action.fields if f.secret}}
                 with_values(values)
 
         if action.fields:
@@ -1102,7 +1103,7 @@ class ProxyTui(App):
         """stdin: text proxy-ctl reads (argv says "-"); only for runs that stay in the TUI."""
         command = model.shown(argv)  # only shown: credentials blanked
         if mode in ("suspend", "pause"):
-            self.foreground(mode, [CTL, *argv])
+            self.foreground(mode, model.command_line(argv), model.is_command(argv))
             return
         # A wrapped QR code no longer scans: it scrolls sideways instead.
         dialog = Output(command, wrap="--qr" not in argv) if mode == "dialog" else None
@@ -1111,9 +1112,9 @@ class ProxyTui(App):
         self.feedback(f"… {command}")
         self.stream(command, argv, dialog, mode == "copy", stdin)
 
-    def foreground(self, mode, argv):
+    def foreground(self, mode, argv, declared=False):
         with self.suspend():
-            ctl._run_foreground(argv, env=model.app_env() if argv[1:2] in (["apps"], ["wrap"]) else None)
+            ctl._run_foreground(argv, env=model.app_env() if declared or argv[1:2] in (["apps"], ["wrap"]) else None)
             if mode == "pause":
                 try:
                     input("\n[enter] back to proxy-tui")
@@ -1159,7 +1160,7 @@ class ProxyTui(App):
                 dialog.write(f"\x1b[31m(exit status {status})\x1b[0m")
         hints = ["o: full output"] if len(out) > 1 and not dialog else []
         self.retry = None
-        if model.needs_root(out, status):
+        if model.needs_root(out, status, argv):
             self.retry = ("dialog" if dialog else "copy" if copy else "run", argv, stdin)
             hints.append("!: retry as root")
             if dialog:

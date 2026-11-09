@@ -485,6 +485,8 @@ telegram, google, cloudflare, private and the like (pkgs/sing-geoip-extended.nix
   };
   tui = {
     enable = true;
+    hideTabs = [ ];
+    tabs = { };
   };
   userControl = {
     enable = false;

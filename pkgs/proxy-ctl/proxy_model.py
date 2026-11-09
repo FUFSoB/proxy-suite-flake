@@ -73,6 +73,7 @@ class Field:
     current: Callable = None  # items: selected row -> what it holds now. The form edits that, and runs only a change
     number: bool = False
     advanced: bool = False  # folded away under "More options"
+    secret: bool = False  # typed masked, never remembered; a declared tab may only put it on stdin
 
 
 @dataclass
@@ -111,6 +112,7 @@ class Tab:
     actions: list = field(default_factory=list)
     tree: bool = False  # rows carry "ancestors" (row keys) and "group": the order means something, so no sorting
     selector: Selector = None
+    declared: bool = False  # from a tab file: its own commands, never read as root
 
 
 def ROW(_):
@@ -149,9 +151,12 @@ def items(value):
 
 
 def form_values(action, values):
-    """Every field's value: text stripped, a list field's a list; what was left out is empty."""
+    """Every field's value: text stripped (a secret as typed), a list field's a list; what was left out is empty."""
     values = values or {}
-    return {f.name: items(values.get(f.name)) if f.items else str(values.get(f.name) or "").strip() for f in action.fields}
+    return {
+        f.name: items(values.get(f.name)) if f.items else str(values.get(f.name) or "") if f.secret else str(values.get(f.name) or "").strip()
+        for f in action.fields
+    }
 
 
 def form_current(action, row=None):
@@ -161,7 +166,9 @@ def form_current(action, row=None):
 
 def form_start(action, row=None, remembered=None):
     """What a form opens with: what is there now where it edits that, else what was last run from it."""
-    return {**{k: v for k, v in (remembered or {}).items() if k not in {f.name for f in action.fields if f.current}}, **form_current(action, row)}
+    secret = {f.name for f in action.fields if f.secret}
+    kept = {k: v for k, v in (remembered or {}).items() if k not in secret and k not in {f.name for f in action.fields if f.current}}
+    return {**kept, **form_current(action, row)}
 
 
 def form_problems(action, values, row=None, choices=None, current=None):
@@ -296,8 +303,11 @@ def can_elevate():
     return ctl.privileged() and not is_root()
 
 
-def needs_root(out, status):
-    """A failed run that root could do: the front ends offer to retry it elevated."""
+def needs_root(out, status, argv=None):
+    """A failed run that root could do: the front ends offer to retry it elevated. Never a
+    declared command: those elevate themselves, if at all."""
+    if argv is not None and is_command(argv):
+        return False
     return bool(status) and status > 0 and can_elevate() and any(ROOT_HINT.search(line) for line in out)
 
 
@@ -1423,6 +1433,230 @@ TABS = [
     ),
 ]
 
+
+# --- declared tabs -------------------------------------------------------------
+# Tabs that are data, not code: one JSON file each, in <dir>/tabs/*.json. Their rows, summary
+# and actions are argv lists the user's own tools take; none goes through proxy-ctl.
+
+
+class Command(list):
+    """A declared action's argv: run as it is, not as proxy-ctl's arguments. secret: its stdin
+    carries a secret field, so nothing shows what it is."""
+
+    secret = False
+
+
+def is_command(argv):
+    return isinstance(argv, Command)
+
+
+def command_line(argv):
+    """What is executed for argv: a declared command as it is, anything else through proxy-ctl."""
+    return list(argv) if is_command(argv) else [CTL, *argv]
+
+
+PLACEHOLDER = re.compile(r"\{(row|field)\.([A-Za-z0-9_-]+)\}")
+TAB_ID = re.compile(r"[a-z][a-z0-9_-]*")  # a widget id: no leading digit
+DECLARED_TIMEOUT = 15
+MODES = ("run", "dialog", "suspend", "pause", "copy")
+
+
+def tui_dirs():
+    """Where tab files are read, later ones overriding earlier ones by id: the configuration's
+    (TUI_DIR, written by services.proxy-suite.tui), then the user's own."""
+    if os.environ.get("PROXY_TUI_DIRS") is not None:
+        return [d for d in os.environ["PROXY_TUI_DIRS"].split(":") if d]
+    config = os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config")
+    return [d for d in (ctl.env("TUI_DIR"), os.path.join(config, "proxy-suite", "tui")) if d]
+
+
+def _fill(template, row, values):
+    """template with {row.x} and {field.y} filled in: text, so a value is never more than its own part of one argument."""
+
+    def one(m):
+        value = (row or {}).get(m.group(2)) if m.group(1) == "row" else values.get(m.group(2))
+        return " ".join(value) if isinstance(value, list) else "" if value is None else str(value)
+
+    return PLACEHOLDER.sub(one, template)
+
+
+def _fill_argv(argv, row, values, fields):
+    out = []
+    for arg in argv:
+        m = PLACEHOLDER.fullmatch(arg)
+        # A list field alone in an argument: one argument per value, as a repeatable flag takes them.
+        if m and m.group(1) == "field" and m.group(2) in fields and fields[m.group(2)].items:
+            out += values.get(m.group(2)) or []
+        else:
+            out.append(_fill(arg, row, values))
+    return out
+
+
+def _run_json(argv, what):
+    try:
+        p = subprocess.run(argv, capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=DECLARED_TIMEOUT)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        raise RuntimeError(f"cannot run {shlex.join(argv)}: {e}") from None
+    if p.returncode:
+        raise RuntimeError((p.stderr.strip().splitlines() or [f"{shlex.join(argv)}: exit status {p.returncode}"])[-1])
+    if what == "summary":
+        return p.stdout.strip()
+    try:
+        rows = json.loads(p.stdout)
+    except ValueError as e:
+        raise RuntimeError(f"{shlex.join(argv)}: not JSON: {e}") from None
+    if not isinstance(rows, list) or not all(isinstance(r, dict) for r in rows):
+        raise RuntimeError(f"{shlex.join(argv)}: not a JSON list of objects")
+    return [{**r, "key": str(r.get("key", i))} for i, r in enumerate(rows)]
+
+
+def _strings(value, what):
+    if not isinstance(value, list) or not value or not all(isinstance(v, str) for v in value):
+        raise ValueError(f"{what} is a non-empty list of strings")
+    return value
+
+
+def _declared_field(spec):
+    if not isinstance(spec, dict) or not isinstance(spec.get("name"), str):
+        raise ValueError("a field needs a name")
+    choices = spec.get("choices")
+    return Field(
+        spec["name"],
+        str(spec.get("label") or spec["name"]),
+        str(spec.get("hint") or ""),
+        optional=bool(spec.get("optional")),
+        choices=_listed([str(c) for c in choices]) if choices else None,
+        fixed=bool(choices) and bool(spec.get("fixed")),
+        items=bool(spec.get("items")),
+        number=bool(spec.get("number")),
+        advanced=bool(spec.get("advanced")),
+        secret=bool(spec.get("secret")),
+    )
+
+
+def _declared_action(spec):
+    if not isinstance(spec, dict) or not isinstance(spec.get("key"), str):
+        raise ValueError("an action needs a key")
+    label = str(spec.get("label") or spec["key"])
+    argv = _strings(spec.get("argv"), f"action {label}: argv")
+    fields = [_declared_field(f) for f in spec.get("fields") or []]
+    by_name = {f.name: f for f in fields}
+    secrets = {f.name for f in fields if f.secret}
+    for arg in argv:
+        for kind, name in PLACEHOLDER.findall(arg):
+            if kind == "field" and name in secrets:
+                raise ValueError(f"action {label}: secret field {name} in argv; secrets go on stdin")
+    stdin = spec.get("stdin")
+    if stdin is not None and not isinstance(stdin, str):
+        raise ValueError(f"action {label}: stdin is text")
+    mode = spec.get("mode", "run")
+    if mode not in MODES:
+        raise ValueError(f"action {label}: mode is one of {', '.join(MODES)}")
+    if stdin is not None and mode in ("suspend", "pause"):
+        raise ValueError(f"action {label}: a {mode} action reads the terminal, not stdin")
+    secret_stdin = stdin is not None and any(f"{{field.{n}}}" in stdin for n in secrets)
+
+    def run(row, values, _states):
+        command = Command(_fill_argv(argv, row, values, by_name))
+        command.secret = secret_stdin
+        return command
+
+    when = spec.get("when")
+    if when is not None and not isinstance(when, dict):
+        raise ValueError(f"action {label}: when is an object of row fields")
+
+    def matches(row, when=when):
+        return all(str(row.get(k)) in (map(str, v) if isinstance(v, list) else [str(v)]) for k, v in when.items())
+
+    return Action(
+        spec["key"],
+        label,
+        run,
+        when=matches if when is not None else (ROW if spec.get("row") else None),
+        fields=fields,
+        confirm=bool(spec.get("confirm")),
+        mode=mode,
+        tty=bool(spec.get("tty")) or mode in ("suspend", "pause"),
+        stdin=(lambda row, values: _fill(stdin, row, values)) if stdin is not None else None,
+    )
+
+
+def declared_tab(spec):
+    """A Tab from a tab file's JSON. ValueError: it is not one, and why."""
+    if not isinstance(spec, dict):
+        raise ValueError("a tab file holds one JSON object")
+    tab_id = spec.get("id")
+    if not isinstance(tab_id, str) or not TAB_ID.fullmatch(tab_id):
+        raise ValueError("id is a lowercase letter, then letters, digits, - and _")
+    columns = spec.get("columns")
+    if not isinstance(columns, list) or not columns or not all(isinstance(c, list) and len(c) == 2 and all(isinstance(x, str) for x in c) for c in columns):
+        raise ValueError("columns is a list of [row field, heading]")
+    rows = _strings(spec.get("rows"), "rows")
+    summary = _strings(spec["summary"], "summary") if spec.get("summary") is not None else None
+    actions = [_declared_action(a) for a in spec.get("actions") or []]
+    return Tab(
+        tab_id,
+        str(spec.get("title") or tab_id),
+        lambda _: True,
+        [tuple(c) for c in columns],
+        lambda _: _run_json(rows, "rows"),
+        summary=(lambda: _run_json(summary, "summary")) if summary else None,
+        actions=actions,
+        declared=True,
+    )
+
+
+def _broken_tab(tab_id, why):
+    def rows(_):
+        raise RuntimeError(why)
+
+    return Tab(tab_id, tab_id, lambda _: True, [("key", "")], rows, declared=True)
+
+
+def read_declared(dirs):
+    """(tabs by id with their order, ids to hide) from dirs: a later file replaces an earlier one
+    with the same id; a file that is no tab becomes one that says why."""
+    tabs, hidden = {}, set()
+    for d in dirs:
+        try:
+            with open(os.path.join(d, "settings.json")) as f:
+                settings = json.load(f)
+            hidden |= {str(t) for t in settings.get("hide") or []}
+        except FileNotFoundError:
+            pass
+        except (OSError, ValueError, AttributeError) as e:
+            tabs["settings"] = (_broken_tab("settings", f"{d}/settings.json: {e}"), 0)
+        try:
+            names = sorted(n for n in os.listdir(os.path.join(d, "tabs")) if n.endswith(".json"))
+        except OSError:
+            continue
+        for name in names:
+            path, stem = os.path.join(d, "tabs", name), name.removesuffix(".json")
+            try:
+                with open(path) as f:
+                    spec = json.load(f)
+                tab = declared_tab(spec)
+                order = spec.get("order", 1000)
+                if not isinstance(order, int):
+                    raise ValueError("order is a number")
+            except (OSError, ValueError) as e:
+                tab, order = _broken_tab(stem if TAB_ID.fullmatch(stem) else "broken", f"{path}: {e}"), 1000
+            tabs[tab.id] = (tab, order)
+    return tabs, hidden
+
+
+def arrange(builtin, dirs):
+    """The tab bar: the built-in tabs at 0, 10, 20…, the declared ones at their order, minus the hidden.
+    A declared tab with a built-in's id replaces it."""
+    declared, hidden = read_declared(dirs)
+    placed = [declared.pop(t.id, (t, i * 10)) for i, t in enumerate(builtin)] + list(declared.values())
+    # sorted is stable: equal orders keep built-ins first, then files in the order read.
+    return [tab for tab, _ in sorted(placed, key=lambda p: p[1]) if tab.id not in hidden]
+
+
+BUILTIN_TABS = TABS
+TABS = arrange(BUILTIN_TABS, tui_dirs())
+
 WHERE = Action("w", "How is a domain routed", lambda r, v, _: ["where", v["domain"]], fields=[DOMAIN], mode="dialog")
 
 # The share-link schemes scripts/proxy_url_parsers.py parses. http(s) is both an HTTP proxy
@@ -1635,6 +1869,11 @@ def redact(text):
 def shown(argv, via=None, stdin=None):
     """The command line a toast, a dialog title or a notification shows for argv; with stdin,
     what goes on it too, so a confirmation shows what it would add."""
+    if is_command(argv):
+        line = shlex.join(argv)
+        if stdin is not None:
+            line += " < <secret>" if argv.secret else f" < {shlex.quote(stdin)}"
+        return redact(line)
     line = f"{via + ' ' if via else ''}proxy-ctl {shlex.join(argv)}"
     if stdin is not None:
         if stdin.startswith("{"):
@@ -1691,9 +1930,9 @@ def popen(argv, root=None, stdin=None):
     root: "pkexec" to run it as root, asking through the desktop's polkit agent.
     stdin: text for it to read (argv then says "-"), kept out of argv, ps and sudo's log."""
     p = subprocess.Popen(
-        elevated(argv, root) if root else [CTL, *argv], stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+        elevated(argv, root) if root and not is_command(argv) else command_line(argv), stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
         stdin=subprocess.DEVNULL if stdin is None else subprocess.PIPE,
-        text=True, errors="replace", start_new_session=True, env=app_env() if argv[:1] in (["apps"], ["wrap"]) else None,
+        text=True, errors="replace", start_new_session=True, env=app_env() if is_command(argv) or argv[:1] in (["apps"], ["wrap"]) else None,
     )
     feed(p, stdin)
     return p

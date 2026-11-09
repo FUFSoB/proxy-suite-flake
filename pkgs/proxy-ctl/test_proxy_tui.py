@@ -209,6 +209,42 @@ class TuiTest(unittest.TestCase):
 
         asyncio.run(run())
 
+    def test_declared_tab(self):
+        """A tab file's tab: its rows, its action's form with a masked secret, and the command it runs."""
+        spec = {
+            "id": "vpn", "title": "VPN", "order": 5, "columns": [["name", "Name"], ["state", "State"]],
+            "rows": ["printf", '[{"key":"corp","name":"corp","state":"down"}]'],
+            "actions": [{"key": "u", "label": "Connect", "when": {"state": "down"}, "argv": ["corp-vpn", "up", "--stdin"],
+                         "fields": [{"name": "otp", "label": "2FA code", "secret": True}], "stdin": "{field.otp}\n"}],
+        }
+        tab = model.declared_tab(spec)
+        tabs = [model.TABS[0], tab, *model.TABS[1:]]
+
+        async def run():
+            with mock.patch.object(tui, "TABS", tabs), mock.patch.object(model, "TABS", tabs):
+                app = tui.ProxyTui()
+                async with app.run_test(size=(100, 30)) as pilot:
+                    await self.settle(app, pilot)
+                    app.main.query_one("#tabs", tui.TabbedContent).active = "vpn"
+                    await self.settle(app, pilot)
+                    self.assertEqual([k.value for k in app.table("vpn").rows], ["corp"])
+                    app.focus_table()
+                    await pilot.press("u")
+                    await pilot.pause()
+                    self.assertIsInstance(app.screen, tui.Form)
+                    box = app.screen.query_one("#field-otp")
+                    self.assertTrue(box.password)
+                    box.value = "123456"
+                    await pilot.press("ctrl+s")
+                    await pilot.pause()
+                    argv, stdin = self.ran.pop()
+                    self.assertEqual((list(argv), stdin), (["corp-vpn", "up", "--stdin"], "123456\n"))
+                    self.assertTrue(model.is_command(argv))
+                    # Not kept for the form's next opening.
+                    self.assertEqual(app.typed["Connect"], {})
+
+        asyncio.run(run())
+
     def test_ui(self):
         # Not IsolatedAsyncioTestCase: its asyncio debug mode makes Textual crawl.
         asyncio.run(self.ui())
