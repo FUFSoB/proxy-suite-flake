@@ -281,6 +281,11 @@ let
     lib.optionalAttrs ctx.constants.privileged (
       {
         ProtectSystem = "strict";
+        # The start scripts hand large subscription caches to jq through bash
+        # here-strings; past a pipe's capacity bash writes them to a temp file,
+        # and ProtectSystem leaves /tmp read-only. Give each such unit its own
+        # writable /tmp.
+        PrivateTmp = true;
       }
       # "-": the socks unit may not have made its runtime directory yet.
       // lib.optionalAttrs (extra != [ ]) { ReadWritePaths = map (path: "-${path}") extra; }
