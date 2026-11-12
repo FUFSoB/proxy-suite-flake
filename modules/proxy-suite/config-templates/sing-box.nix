@@ -212,6 +212,7 @@ let
       tunAutoRouteRuleIndex ? defaultTunAutoRouteRulePriority,
       tunAutoRedirect ? true,
       tunStrictRoute ? true,
+      tunExclude ? [ ],
       forceLocalDnsViaProxy ? false,
       useOutboundRoutingMark ? false,
       enableClashApi ? clashApiEnabled,
@@ -367,6 +368,9 @@ let
                 iproute2_table_index = tunAutoRouteTableIndex;
                 iproute2_rule_index = tunAutoRouteRuleIndex;
               }
+              // lib.optionalAttrs (tunAutoRoute && tunExclude != [ ]) {
+                route_exclude_address = tunExclude;
+              }
             );
 
           outbounds = [
@@ -490,6 +494,7 @@ in
     tunAutoRoute = true;
     tunAutoRedirect = true;
     tunStrictRoute = true;
+    tunExclude = globalTun.localSubnets;
     forceLocalDnsViaProxy = false;
     # Only for debug.connectionLog to read the connections.
     enableClashApi = connectionLogEnabled;

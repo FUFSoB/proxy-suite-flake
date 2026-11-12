@@ -100,6 +100,8 @@ Changes and secrets need root or the userControl group.
   proxy outbounds disable|enable <tag>   exclude from automatic use (selection, autoProxy), or undo
   proxy outbounds test [tag...] [--ping] [--delay] [--download]
                                          test ping, delay, download speed (default: ping, delay)
+  proxy outbounds rank [tag...] [--select]
+                                         rank by latency (delay, then ping); --select pins the fastest
   proxy outbounds link <tag> [--qr|--json|--config]
                                          its link, QR code, JSON, or client config
   proxy pin [tag] [--in <group>]         always use this outbound (no tag: pick from a menu);
@@ -935,6 +937,11 @@ COMPLETE = {
             "--download": "timed download through each outbound",
         },
     },
+    "proxy outbounds rank": {
+        "args": _outbound_choices,
+        "repeat": True,
+        "flags": {"--select": "pin the fastest outbound"},
+    },
     "proxy pin": {
         "args": lambda: {t: d for t, d in {**_outbound_choices(), **_group_choices()}.items() if t not in _outbound_disabled()},
         "flags": {"--in": "hold a group on one of its members"},
@@ -1750,10 +1757,12 @@ def cmd_outbounds(verb="list", *args):
         cmd_outbound_enable(*args)
     elif verb == "test":
         cmd_outbounds_test(*args)
+    elif verb == "rank":
+        cmd_outbounds_rank(*args)
     elif verb == "link":
         _outbound_link(*args)
     else:
-        usage("proxy outbounds [list|add [tag] <url|json|->|chain <tag> <through-tag>|rm <tag>|disable <tag>|enable <tag>|test [tag...]|link <tag>]")
+        usage("proxy outbounds [list|add [tag] <url|json|->|chain <tag> <through-tag>|rm <tag>|disable <tag>|enable <tag>|test [tag...]|rank [tag...] [--select]|link <tag>]")
 
 
 def _outbound_inventory():
@@ -2255,6 +2264,66 @@ def cmd_outbounds_test(*args):
         print((f"  {tag:<{width}}" + "".join(f"{c:<12}" for c in cells)).rstrip(), flush=True)
     for note in notes:
         print(note, file=sys.stderr)
+
+
+def _latency_ms(text):
+    """Milliseconds from a test cell like ``"123 ms"``, or None for non-results."""
+    match = re.search(r"(\d+(?:\.\d+)?)\s*ms", str(text or ""))
+    return float(match.group(1)) if match else None
+
+
+def cmd_outbounds_rank(*args):
+    """Rank outbounds by latency (delay, ping as fallback); --select pins the fastest."""
+    select = "--select" in args
+    unknown = [a for a in args if a.startswith("-") and a != "--select"]
+    if unknown:
+        die(f"Unknown option: {unknown[0]}")
+    _require_outbound_inventory()
+    all_tags = _outbound_tags()
+    disabled = set(_outbound_disabled())
+    named = [a for a in args if not a.startswith("-")]
+    tags = named or [t for t in all_tags if t not in disabled]
+    for tag in tags:
+        if tag not in all_tags:
+            die(f"Unknown outbound: {tag}")
+
+    endpoints = {}
+    try:
+        endpoints = read_json(_runtime_file("outbound-endpoints.json"))
+    except (PermissionError, OSError, ValueError):
+        pass
+    test = {}
+    try:
+        test = read_json(_runtime_file("outbound-test.json"))
+    except (OSError, ValueError):
+        pass
+    backend = test.get("outbounds") or {}
+
+    def latency(tag):
+        if backend.get(tag):
+            ms = _latency_ms(_test_delay(backend[tag], test.get("url") or URL_TEST_DEFAULT))
+            if ms is not None:
+                return ms
+        return _latency_ms(_test_ping(endpoints.get(tag)))
+
+    with ThreadPoolExecutor(max_workers=16) as pool:
+        rows = [(tag, pool.submit(latency, tag)) for tag in tags]
+        rows = [(tag, future.result()) for tag, future in rows]
+    rows.sort(key=lambda row: (row[1] is None, row[1] if row[1] is not None else float("inf")))
+
+    width = max([12] + [len(tag) + 2 for tag in tags])
+    print(f"  {'TAG':<{width}}{'LATENCY':<12}")
+    for tag, ms in rows:
+        print(f"  {tag:<{width}}{(f'{ms:.0f} ms' if ms is not None else '-'):<12}", flush=True)
+
+    winner, best = rows[0] if rows else (None, None)
+    if not select:
+        return
+    if best is None:
+        print("No outbound measured; nothing pinned.", file=sys.stderr)
+        return
+    print(f"\nFastest: {winner}")
+    cmd_pin(winner)
 
 
 def _outbound_tree(inventory):

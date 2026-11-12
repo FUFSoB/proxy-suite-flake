@@ -63,6 +63,7 @@ let
     tunDefaultConfig
     tunManualFixture
     tunServiceConfig
+    tunExcludeConfig
     ;
 in
 {
@@ -321,6 +322,17 @@ in
       assert inbound.iproute2_table_index == checkConstants.tunAutoRouteTableIndex;
       assert inbound.iproute2_rule_index == checkConstants.tunAutoRouteRulePriority;
       assert tunDefaultConfig.route.auto_detect_interface == true;
+      true
+    )
+    (
+      let
+        inbound = builtins.head (builtins.filter (item: item.tag == "tun-in") tunExcludeConfig.inbounds);
+      in
+      assert inbound.route_exclude_address == [
+        "10.0.0.0/8"
+        "172.16.0.0/12"
+        "192.168.0.0/16"
+      ];
       true
     )
     (ok (tunManualFixture.config.networking.nftables.enable))

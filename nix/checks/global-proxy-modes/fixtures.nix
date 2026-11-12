@@ -183,6 +183,20 @@ let
     }
   ];
 
+  tunExcludeFixture = evalProxySuite [
+    baseModule
+    {
+      services.proxy-suite.proxy.tun = {
+        enable = true;
+        localSubnets = [
+          "10.0.0.0/8"
+          "172.16.0.0/12"
+          "192.168.0.0/16"
+        ];
+      };
+    }
+  ];
+
   invalidGlobalProxyModeAssertions = mkFailingAssertions mkBadFixture [
     # TUN and TProxy can no longer both autostart: proxy.autostart holds one mode.
 
@@ -209,6 +223,7 @@ let
   ];
 
   tunDefaultConfig = mkTunConfig tunManualFixture;
+  tunExcludeConfig = mkTunConfig tunExcludeFixture;
   tunServiceConfig = tunManualFixture.config.systemd.services."proxy-suite-tun".serviceConfig;
   tunCleanupScript = generated.readDerivation tunServiceConfig.ExecStopPost;
 in
@@ -248,5 +263,7 @@ in
     tunDefaultConfig
     tunManualFixture
     tunServiceConfig
+    tunExcludeFixture
+    tunExcludeConfig
     ;
 }

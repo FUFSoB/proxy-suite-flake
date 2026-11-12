@@ -1063,6 +1063,7 @@ TABS = [
                 mode="dialog",
             ),
             Action("T", "test all", lambda r, *_: ["proxy", "outbounds", "test"], mode="dialog"),
+            Action("R", "rank and pin the fastest", lambda r, *_: ["proxy", "outbounds", "rank", "--select"], mode="dialog"),
             Action(
                 "n",
                 "add an outbound…",
