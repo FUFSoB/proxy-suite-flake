@@ -213,6 +213,7 @@ let
       tunAutoRedirect ? true,
       tunStrictRoute ? true,
       tunExclude ? [ ],
+      tunExcludeInterfaces ? [ ],
       forceLocalDnsViaProxy ? false,
       useOutboundRoutingMark ? false,
       enableClashApi ? clashApiEnabled,
@@ -371,6 +372,9 @@ let
               // lib.optionalAttrs (tunAutoRoute && tunExclude != [ ]) {
                 route_exclude_address = tunExclude;
               }
+              // lib.optionalAttrs (tunAutoRoute && tunExcludeInterfaces != [ ]) {
+                exclude_interface = tunExcludeInterfaces;
+              }
             );
 
           outbounds = [
@@ -495,6 +499,7 @@ in
     tunAutoRedirect = true;
     tunStrictRoute = true;
     tunExclude = globalTun.localSubnets;
+    tunExcludeInterfaces = globalTun.excludeInterfaces;
     forceLocalDnsViaProxy = false;
     # Only for debug.connectionLog to read the connections.
     enableClashApi = connectionLogEnabled;

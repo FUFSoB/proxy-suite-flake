@@ -169,7 +169,9 @@ Part of the [proxy-suite options reference](./index.md).
   - tun
     - [enable](#services-proxy-suite-proxy-tun-enable)
     - [address](#services-proxy-suite-proxy-tun-address)
+    - [excludeInterfaces](#services-proxy-suite-proxy-tun-excludeinterfaces)
     - [interface](#services-proxy-suite-proxy-tun-interface)
+    - [localSubnets](#services-proxy-suite-proxy-tun-localsubnets)
     - [mtu](#services-proxy-suite-proxy-tun-mtu)
   - urlTest
     - [interval](#services-proxy-suite-proxy-urltest-interval)
@@ -1584,6 +1586,18 @@ TUN interface IPv4 address (CIDR)\.
 **Type:** IPv4 CIDR\
 **Default:** `"172.19.0.1/30"`
 
+<a id="services-proxy-suite-proxy-tun-excludeinterfaces"></a>
+## services\.proxy-suite\.proxy\.tun\.excludeInterfaces
+
+Interfaces whose forwarded traffic skips the TUN, such as a NATed VM’s tap that does its
+own routing\. Without this, auto_redirect redirects their TCP to a local port, which a
+host firewall dropping input from that interface then kills\. Their return path must be
+in ` localSubnets ` too\.
+
+**Type:** list of network interface name\
+**Default:** `[ ]`\
+**Example:** `[ "vm-agent" ]`
+
 <a id="services-proxy-suite-proxy-tun-interface"></a>
 ## services\.proxy-suite\.proxy\.tun\.interface
 
@@ -1591,6 +1605,15 @@ TUN interface name\.
 
 **Type:** network interface name\
 **Default:** `"singtun0"`
+
+<a id="services-proxy-suite-proxy-tun-localsubnets"></a>
+## services\.proxy-suite\.proxy\.tun\.localSubnets
+
+Subnets that skip the TUN, such as your corp VPN, LAN and VM bridges (DNS still goes through it)\. IPv6 works too\.
+
+**Type:** list of IPv4 or IPv6 address or CIDR\
+**Default:** `[ ]`\
+**Example:** `[ "172.16.0.0/12" "10.0.0.0/8" "192.168.0.0/16" ]`
 
 <a id="services-proxy-suite-proxy-tun-mtu"></a>
 ## services\.proxy-suite\.proxy\.tun\.mtu

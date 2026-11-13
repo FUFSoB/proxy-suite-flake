@@ -170,6 +170,8 @@ Changes and secrets need root or the userControl group.
   proxy outbounds disable|enable <tag>   exclude from automatic use (selection, autoProxy), or undo
   proxy outbounds test [tag...] [--ping] [--delay] [--download]
                                          test ping, delay, download speed (default: ping, delay)
+  proxy outbounds rank [tag...] [--select]
+                                         rank by latency (delay, then ping); --select pins the fastest
   proxy outbounds link <tag> [--qr|--json|--config]
                                          its link, QR code, JSON, or client config
   proxy pin [tag] [--in <group>]         always use this outbound (no tag: pick from a menu);

@@ -36,5 +36,17 @@ in
         "192.168.0.0/16"
       ];
     };
+
+    excludeInterfaces = mkOption {
+      type = types.listOf interfaceType;
+      default = [ ];
+      description = ''
+        Interfaces whose forwarded traffic skips the TUN, such as a NATed VM's tap that does its
+        own routing. Without this, auto_redirect redirects their TCP to a local port, which a
+        host firewall dropping input from that interface then kills. Their return path must be
+        in `localSubnets` too.
+      '';
+      example = [ "vm-agent" ];
+    };
   };
 }
