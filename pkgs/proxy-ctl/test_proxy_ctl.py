@@ -68,8 +68,24 @@ class NscdWarningTest(unittest.TestCase):
 
     def test_no_nscd_is_quiet(self):
         # A stub resolver on loopback is no leak: the route's forwarder answers it.
-        with mock.patch.dict(os.environ, {"NSCD_SOCKET": "/nonexistent/socket"}):
+        with mock.patch.dict(os.environ, {"NSCD_SOCKET": "/nonexistent/socket",
+                                          "RESOLVED_VARLINK_SOCKET": "/nonexistent/varlink"}):
             assert run(ctl._warn_nscd, "tun")[2] == ""
+
+    def test_nss_resolve_warns_too(self):
+        # nss-resolve hands lookups to systemd-resolved over varlink, outside the cgroup too;
+        # resolved's stub on 127.0.0.53 alone is no leak.
+        with tempfile.TemporaryDirectory() as tmp:
+            varlink, nsswitch = os.path.join(tmp, "varlink"), os.path.join(tmp, "nsswitch.conf")
+            open(varlink, "w").close()
+            base = {"NSCD_SOCKET": "/nonexistent/socket", "RESOLVED_VARLINK_SOCKET": varlink, "NSSWITCH_FILE": nsswitch}
+            for hosts, warns in (("files dns", False), ("mymachines resolve [!UNAVAIL=return] files dns", True),
+                                 ("files dns # resolve", False)):
+                with open(nsswitch, "w") as f:
+                    f.write(f"passwd: files\nhosts: {hosts}\n")
+                with mock.patch.dict(os.environ, base):
+                    err = run(ctl._warn_nscd, None, "--via wg")[2]
+                self.assertEqual("systemd-resolved" in err and "--via wg" in err, warns, (hosts, err))
 
 
 class SharedFilesTest(unittest.TestCase):

@@ -416,7 +416,7 @@ def _host_addresses(config: str) -> str:
                 try:
                     interface = ipaddress.ip_interface(item)
                 except ValueError as exc:
-                    raise ConfigError(f"invalid interface Address '{item}'") from exc
+                    raise ConfigError(f"invalid interface Address {item!r}") from exc
                 hosts.append(f"{interface.ip}/{interface.max_prefixlen}")
             line = f"{match.group(1)}{', '.join(hosts)}"
         lines.append(line)
@@ -788,7 +788,7 @@ def validate_config(config: str, allow_hooks: bool = False) -> None:
                 raise ConfigError(f"configuration has a key with non-ASCII characters: {key[:40]!r}")
             if key in FORBIDDEN_WG_QUICK_KEYS:
                 raise ConfigError(
-                    f"configuration contains privileged wg-quick directive '{key}'; "
+                    f"configuration contains privileged wg-quick directive {key!r}; "
                     "set allowConfigHooks = true only for trusted input"
                 )
 

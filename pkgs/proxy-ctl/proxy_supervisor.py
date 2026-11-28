@@ -1550,7 +1550,7 @@ def parse_since(value):
     if value in ("today", "yesterday"):
         midnight = datetime.datetime.combine(datetime.date.today(), datetime.time())
         return midnight.timestamp() - (86400 if value == "yesterday" else 0)
-    if value[:1] in "-+":
+    if value[:1] and value[0] in "-+":
         return now + (1 if value[0] == "+" else -1) * timespan(value[1:])
     if value.endswith(" ago"):
         return now - timespan(value[:-4])

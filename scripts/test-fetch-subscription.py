@@ -567,13 +567,22 @@ class BackendCheckTests(unittest.TestCase):
         self.assertEqual(kept, ["a", "bad"])
         self.assertIn("does not run", err)
 
-    def test_out_of_runs_keeps_the_rest_unchecked(self):
+    def test_out_of_runs_never_keeps_a_refused_entry(self):
+        # Past the budget, what is left is checked once more as a whole: an entry the backend
+        # refuses would stop its start, so it never stays unchecked.
         tags = [f"bad{i}" for i in range(10)] + [str(i) for i in range(20)]
         for style in ("xray", "none"):
             with self.subTest(style=style), mock.patch.object(self.fetch, "MAX_CHECK_RUNS", 5):
                 kept, err = self.keep(tags, style)
-                self.assertTrue(set(map(str, range(20))) <= set(kept), kept)
-                self.assertIn("left unchecked", err)
+                self.assertFalse([t for t in kept if t.startswith("bad")], kept)
+                self.assertIn("refuses them together", err)
+
+    def test_out_of_runs_keeps_a_rest_the_backend_takes(self):
+        tags = ["bad0", "bad1"] + [str(i) for i in range(20)]
+        with mock.patch.object(self.fetch, "MAX_CHECK_RUNS", 3):
+            kept, err = self.keep(tags)
+        self.assertEqual(kept, [str(i) for i in range(20)])
+        self.assertNotIn("refuses them together", err)
 
 
 def _xray_config(remark, outbound, *extra):
@@ -641,6 +650,43 @@ class JsonSubscriptionTests(unittest.TestCase):
         self.assertTrue(obs[0]["multiplex"]["enabled"])
         self.assertIn("private address", err)
         self.assertEqual(len(self.entries(body, "sing-box", allow_private=True)[0]), 2)
+
+    def test_keys_in_another_case_go(self):
+        # Go's JSON reads a key in any case, the last of two winning: what the checks read
+        # as spelled must not slip past them in another case.
+        trojan = {"type": "trojan", "server": "8.8.8.8", "server_port": 443, "password": "x",
+                  "tls": {"enabled": True, "server_name": "a.com"}}
+        sing_box = [
+            {**trojan, "tag": "detour", "Detour": "nonexistent"},
+            {**trojan, "tag": "server", "Server": "127.0.0.1"},
+            {**trojan, "tag": "insecure", "tls": {**trojan["tls"], "Insecure": True}},
+            {**trojan, "tag": "ok", "transport": {"type": "ws", "headers": {"Host": "a.com"}}},
+        ]
+        obs, err = self.entries(sing_box, "sing-box")
+        self.assertEqual([ob["tag"] for ob in obs], ["sub-ok"])
+        self.assertEqual(err.count("in case") + err.count("spells"), 3, err)
+        xray = [
+            {"protocol": "socks", "tag": "a", "settings": {"address": "8.8.8.8", "Address": "127.0.0.1", "port": 9050}},
+            {**_xray_vless("b.example.com"), "tag": "b", "StreamSettings": {"sockopt": {"dialerProxy": "direct"}}},
+            _xray_vless("c.example.com", tlsSettings={"AllowInsecure": True}),
+            {"protocol": "Freedom", "tag": "d", "settings": {"address": "8.8.8.8", "redirect": "127.0.0.1:22"}},
+            _xray_vless("e.example.com", wsSettings={"headers": {"Address": "x"}}),
+        ]
+        obs, err = self.entries(xray, "xray")
+        self.assertEqual(len(obs), 1, err)
+        self.assertEqual(obs[0]["settings"]["address"], "e.example.com")
+        self.assertEqual(err.count("in case") + err.count("spells"), 3, err)
+        # A system protocol in another case is no proxy, nor anything else XRay does not dial.
+        obs, err = self.entries([{**_xray_vless("f.example.com"), "protocol": "Loopback"},
+                                 {**_xray_vless("g.example.com"), "protocol": "dokodemo-door"}], "xray")
+        self.assertEqual(obs, [])
+        self.assertIn("not a proxy", err)
+
+    def test_a_malformed_entry_goes_alone(self):
+        body = [_xray_vless("a.example.com"), {"protocol": "vless", "tag": "x", "settings": {"vnext": 5}}]
+        obs, err = self.entries(body, "xray")
+        self.assertEqual(len(obs), 1)
+        self.assertIn("malformed", err)
 
     def test_not_json_or_neither(self):
         self.assertIsNone(proxy_parsing.json_subscription_entries(_make_b64_payload(VLESS_URI)))

@@ -19,7 +19,7 @@ def detect_scheme(url: str) -> str:
 def _parse_url(url: str, tag: str, backend: str) -> dict:
     scheme = detect_scheme(url)
     if scheme not in PARSERS:
-        raise ValueError(f"unsupported scheme '{scheme}'")
+        raise ValueError(f"unsupported scheme {scheme!r}")
 
     parser = PARSERS[scheme]
     if scheme in BACKEND_AWARE_PARSERS:
@@ -215,7 +215,7 @@ def render_xray_outbound(ob: dict, routing_mark: int | None = None) -> dict:
             outbound.update(_xray_sockopt(routing_mark))
         return outbound
 
-    raise ValueError(f"unsupported XRay outbound type '{typ}'")
+    raise ValueError(f"unsupported XRay outbound type {typ!r}")
 
 
 def build_outbound(
@@ -689,6 +689,19 @@ def parse_hybrid_subscription(
 
 XRAY_SYSTEM_PROTOCOLS = ("freedom", "blackhole", "dns", "loopback")
 SING_BOX_SYSTEM_TYPES = ("direct", "block", "dns", "selector", "urltest")
+# XRay names its protocols in any case ("Freedom" is freedom): an entry is one of these.
+XRAY_PROXY_PROTOCOLS = ("vless", "vmess", "trojan", "shadowsocks", "socks", "http", "hysteria", "wireguard")
+# Both backends decode JSON with Go's encoding/json: a key matches its field in any case, and
+# of two that do, the last wins. The checks below read keys as spelled, so an entry goes when
+# two of its keys differ only in case, or when it spells a key they read any other way:
+# "Detour", "Server" next to "server", "StreamSettings", "allowinsecure".
+XRAY_CHECKED_KEYS = {
+    key.lower(): key
+    for key in (
+        "protocol", "settings", "streamSettings", "address", "vnext", "servers", "peers", "endpoint",
+        "sockopt", "proxySettings", "allowInsecure", "dialerProxy", "fragment", "tag",
+    )
+}
 # sing-box dial fields that would steer around this host's routing (detour, marks, an
 # interface, a bind address) or name a DNS server this config does not have.
 SING_BOX_DIAL_KEYS = (
@@ -704,6 +717,46 @@ def _json_kind(outbound) -> "str | None":
         return "xray"
     if isinstance(outbound.get("type"), str):
         return "sing-box"
+    return None
+
+
+def _key_case_problem(outbound: dict, kind: str) -> "str | None":
+    """Why the backend could read `outbound` otherwise than these checks do (see
+    XRAY_CHECKED_KEYS), or None. Header maps are free-form and left alone."""
+    stack = [outbound]
+    while stack:
+        item = stack.pop()
+        if isinstance(item, list):
+            stack.extend(item)
+        elif isinstance(item, dict):
+            folded: dict[str, str] = {}
+            for key, value in item.items():
+                key = str(key)
+                low = key.lower()
+                if low in folded:
+                    return f"its keys {folded[low]!r} and {key!r} differ only in case"
+                folded[low] = key
+                if kind == "xray" and XRAY_CHECKED_KEYS.get(low, key) != key:
+                    return f"it spells {XRAY_CHECKED_KEYS[low]!r} as {key!r}"
+                if low != "headers":
+                    stack.append(value)
+    if kind == "sing-box":
+        # sing-box's own fields are all lowercase: the outbound's, its transport's, its TLS's.
+        scopes = [outbound]
+        if isinstance(outbound.get("transport"), dict):
+            scopes.append(outbound["transport"])
+        stack = [outbound.get("tls")]
+        while stack:
+            item = stack.pop()
+            if isinstance(item, dict):
+                scopes.append(item)
+                stack.extend(item.values())
+            elif isinstance(item, list):
+                stack.extend(item)
+        for scope in scopes:
+            for key in scope:
+                if str(key) != str(key).lower():
+                    return f"it spells {str(key).lower()!r} as {str(key)!r}"
     return None
 
 
@@ -750,7 +803,7 @@ def _xray_config_entries(config: dict) -> list[tuple[str, dict]]:
     is not freedom, blackhole or dns. A fragment freedom it dials through comes along as
     `fragment` (_xray_tweaks' mark); a chain through anything else does not."""
     outbounds = [ob for ob in config.get("outbounds") or [] if isinstance(ob, dict)]
-    proxies = [ob for ob in outbounds if ob.get("protocol") not in XRAY_SYSTEM_PROTOCOLS]
+    proxies = [ob for ob in outbounds if str(ob.get("protocol")).lower() not in XRAY_SYSTEM_PROTOCOLS]
     main = next((ob for ob in proxies if ob.get("tag") == "proxy"), proxies[0] if proxies else None)
     if main is None:
         return []
@@ -759,7 +812,7 @@ def _xray_config_entries(config: dict) -> list[tuple[str, dict]]:
     hop = sockopt.get("dialerProxy") if isinstance(sockopt, dict) else None
     if hop:
         through = next((ob for ob in outbounds if ob.get("tag") == hop), None)
-        fragment = ((through or {}).get("settings") or {}).get("fragment") if through and through.get("protocol") == "freedom" else None
+        fragment = ((through or {}).get("settings") or {}).get("fragment") if through and str(through.get("protocol")).lower() == "freedom" else None
         if isinstance(fragment, dict):
             main["_fragment"] = {k: str(v) for k, v in fragment.items() if k in FRAGMENT_DEFAULTS}
         else:
@@ -794,18 +847,20 @@ def json_subscription_entries(data: bytes) -> "tuple[str, list] | None":
                     entries.extend(_xray_config_entries(item))
                 except ValueError as exc:
                     print(f"warning: skipping config {index}: {exc}", file=sys.stderr)
+                except Exception as exc:  # A malformed config goes, not the whole subscription.
+                    print(f"warning: skipping config {index}: malformed ({type(exc).__name__})", file=sys.stderr)
             else:
                 entries.extend((str(ob.get("tag") or ""), ob) for ob in item["outbounds"]
-                               if ob.get("type") not in SING_BOX_SYSTEM_TYPES)
+                               if isinstance(ob, dict) and str(ob.get("type")).lower() not in SING_BOX_SYSTEM_TYPES)
         return kind, entries
     kinds = {_json_kind(item) for item in items}
     if len(kinds) != 1 or None in kinds:
         return None
     kind = kinds.pop()
     for ob in items:
-        if kind == "xray" and ob.get("protocol") not in XRAY_SYSTEM_PROTOCOLS:
+        if kind == "xray" and str(ob.get("protocol")).lower() not in XRAY_SYSTEM_PROTOCOLS:
             entries.append((str(ob.get("tag") or ""), ob))
-        elif kind == "sing-box" and ob.get("type") not in SING_BOX_SYSTEM_TYPES:
+        elif kind == "sing-box" and str(ob.get("type")).lower() not in SING_BOX_SYSTEM_TYPES:
             entries.append((str(ob.get("tag") or ""), ob))
     return kind, entries
 
@@ -841,10 +896,14 @@ def parse_json_subscription(
             print(f"warning: subscription has more than {MAX_SUBSCRIPTION_ENTRIES} entries: the rest are left out", file=sys.stderr)
             break
         outbound = json.loads(json.dumps(outbound))
-        name = outbound.get("protocol") or outbound.get("type")
+        name = repr(str(outbound.get("protocol") or outbound.get("type")))[:40]
         try:
             if keys := local_file_keys(outbound):
                 raise ValueError(f"it names a local file or program ({', '.join(keys)})")
+            if problem := _key_case_problem(outbound, kind):
+                raise ValueError(problem)
+            if kind == "xray" and str(outbound.get("protocol")).lower() not in XRAY_PROXY_PROTOCOLS:
+                raise ValueError("it is not a proxy XRay dials")
             if kind == "xray":
                 fragment = outbound.pop("_fragment", None)
                 outbound.pop("proxySettings", None)
@@ -868,6 +927,9 @@ def parse_json_subscription(
             continue
         except ValueError as exc:
             print(f"warning: skipping entry {index} ({name}): {exc}", file=sys.stderr)
+            continue
+        except Exception as exc:  # A malformed entry goes, not the whole subscription.
+            print(f"warning: skipping entry {index} ({name}): malformed ({type(exc).__name__})", file=sys.stderr)
             continue
         tag = _unique_tag(make_tag(tag_prefix, remark, index), seen)
         seen.add(tag)

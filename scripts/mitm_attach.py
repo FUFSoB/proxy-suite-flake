@@ -157,6 +157,10 @@ class Refused(Exception):
     pass
 
 
+# The longest a program that changes traffic may take to answer, in seconds.
+MAX_PEER_TIMEOUT = 3600
+
+
 class Peer:
     """One attached program."""
 
@@ -165,7 +169,9 @@ class Peer:
         self.pid, self.uid = peer_credentials(writer)
         self.modify = bool(hello.get("modify"))
         timeout = hello.get("timeout")
-        self.timeout = float(timeout) if isinstance(timeout, (int, float)) and timeout > 0 else default_timeout
+        # Bounded: an answer it may hold a flow for, not forever (inf, or past what a float holds).
+        valid = isinstance(timeout, (int, float)) and not isinstance(timeout, bool) and 0 < timeout <= MAX_PEER_TIMEOUT
+        self.timeout = float(timeout) if valid else default_timeout
         expression = hello.get("filter") or ""
         if not isinstance(expression, str):
             raise Refused("the filter is not a string")
@@ -358,6 +364,9 @@ class Attach:
         copies = {}
         for peer in sorted(self.peers, key=lambda p: not p.modify):
             if peer.closed or not peer.wants(flow, event):
+                # Its filter's verdict on a flow it never takes goes with the flow, too.
+                if ends(event, flow):
+                    peer.forget(flow.id)
                 continue
             if flow.id not in peer.seen:
                 peer.seen.add(flow.id)

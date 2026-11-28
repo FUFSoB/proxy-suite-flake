@@ -132,6 +132,27 @@ class SingBoxTest(unittest.TestCase):
               "url": "https://raw.githubusercontent.com/SagerNet/sing-geosite/rule-set/geosite-google.srs"}],
         )
 
+    def test_loopback_endpoint_leaves(self):
+        # mitm.udp's WireGuard tunnel to mitmproxy on this host, with this host's key: rules
+        # to it go to "proxy"; a WireGuard endpoint out to a server stays, without the mark.
+        raw = sing_box_config()
+        raw["endpoints"] = [
+            {"type": "wireguard", "tag": "mitm-udp", "private_key": "secret", "address": ["10.0.0.1/32"],
+             "peers": [{"address": "127.0.0.1", "port": 51820, "public_key": "k", "allowed_ips": ["0.0.0.0/0"]}]},
+            {"type": "wireguard", "tag": "wg-out", "private_key": "mine", "address": ["10.1.0.2/32"], "routing_mark": 1,
+             "peers": [{"address": "wg.example.com", "port": 51820, "public_key": "k", "allowed_ips": ["0.0.0.0/0"]}]},
+        ]
+        raw["route"]["rules"].append({"type": "logical", "mode": "and", "outbound": "mitm-udp",
+                                      "rules": [{"domain_suffix": ["m.test"]}, {"network": ["udp"]}]})
+        cfg, warnings = export.portable(raw)
+        self.assertEqual([e["tag"] for e in cfg["endpoints"]], ["wg-out"])
+        self.assertNotIn("routing_mark", cfg["endpoints"][0])
+        self.assertNotIn("secret", json.dumps(cfg))
+        self.assertEqual(cfg["route"]["rules"][-1]["outbound"], "proxy")
+        self.assertIn("left out mitm-udp: it leads to this host itself", warnings)
+        del raw["endpoints"][1]
+        self.assertNotIn("endpoints", export.portable(raw)[0])
+
     def test_extra_geoip_and_asn_lists(self):
         base = sing_box_config()
         base["route"]["rule_set"] += [

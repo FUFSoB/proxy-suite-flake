@@ -100,6 +100,11 @@ let
     hand() {
       ${coreutils}/install ${give}-m 0600 /dev/stdin "$state/$1"
     }
+    # A file the userControl groups may write: read once, never through a link or into a
+    # FIFO, and what is checked is what is handed on, not the name read again.
+    take() {
+      ${coreutils}/dd if="$1" iflag=nofollow,nonblock,fullblock bs=4M count=1 status=none 2>/dev/null
+    }
     ${lib.optionalString outbound ''
       ${constants.ensureHopLogin pkgs}
       hand hop-login < ${lib.escapeShellArg constants.hopLoginFile}
@@ -119,18 +124,21 @@ let
         name=''${addon##*/}
         name=''${name%.py}
         case "$name" in "" | *[!A-Za-z0-9_-]*) continue ;; esac
-        hand "addons/$name.py" < "$addon"
+        take "$addon" | hand "addons/$name.py" || {
+          ${coreutils}/rm -f -- "$state/addons/$name.py"
+          continue
+        }
         options="$spool/$name.options.json"
-        if [ -f "$options" ] && [ ! -L "$options" ] \
-          && ${jq} -e 'type == "object"' "$options" > /dev/null 2>&1; then
-          hand "addons/$name.options.json" < "$options"
+        if [ -f "$options" ] && [ ! -L "$options" ]; then
+          take "$options" | ${jq} -e 'select(type == "object")' 2> /dev/null | hand "addons/$name.options.json" \
+            || ${coreutils}/rm -f -- "$state/addons/$name.options.json"
         fi
       done
     fi
     settings=${lib.escapeShellArg constants.mitmSettingsFile}
     if [ -f "$settings" ] && [ ! -L "$settings" ] \
-      && ${jq} -e 'type == "object"' "$settings" > /dev/null 2>&1; then
-      hand settings.json < "$settings"
+      && take "$settings" | ${jq} -e 'select(type == "object")' 2> /dev/null | hand settings.json; then
+      :
     else
       ${coreutils}/rm -f "$state/settings.json"
     fi

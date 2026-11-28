@@ -1095,7 +1095,11 @@ let
         set -euo pipefail
         f=${lib.escapeShellArg mitmCfg.wireguardKeysFile}
         [ -s "$f" ] && [ ! -L "$f" ] && exit 0
-        ${pkgs.coreutils}/bin/rm -f -- "$f"
+        # Only what is no key file: keys the other end linked in meanwhile stay, and the
+        # `ln` below then leaves them be.
+        if [ -L "$f" ] || { [ -e "$f" ] && [ ! -s "$f" ]; }; then
+          ${pkgs.coreutils}/bin/rm -f -- "$f"
+        fi
         ${pkgs.coreutils}/bin/mkdir -p "$(${pkgs.coreutils}/bin/dirname "$f")"
         umask 077
         wg=${pkgs.wireguard-tools}/bin/wg

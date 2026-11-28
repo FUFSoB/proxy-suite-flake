@@ -31,7 +31,8 @@ in
     };
 
     generatorUrl = mkOption {
-      type = types.nullOr types.str;
+      # https only: the profile it sends back holds the private key.
+      type = types.nullOr (types.strMatching "https://.+");
       default = null;
       description = ''
         URL of a WARP profile generator, used if wgcf registration fails (for example, when the

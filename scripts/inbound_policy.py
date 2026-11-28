@@ -358,7 +358,7 @@ def check_user_state(entry) -> dict:
     renderers read it at every start, so a bad one (an import, a hand edit) must not get in."""
     if not isinstance(entry, dict):
         raise PolicyError("a user's state is an object")
-    for key in ("periodStart", "baselineUp", "baselineDown"):
+    for key in ("periodStart", "baselineUp", "baselineDown", "carriedUp", "carriedDown", "carriedUntil"):
         if key in entry and not _count(entry[key]):
             raise PolicyError(f"{key} must be a whole number")
     # A date the calendar functions still take (the year 9999).
@@ -435,25 +435,67 @@ def day_total(stats: dict, day: str, name: str) -> int:
     return sum(day_traffic(stats, day, name))
 
 
-def period_traffic(stats: dict, user_state: dict, name: str) -> tuple[int, int]:
-    """(up, down) since the period began: every day from its first, less what that day had
-    before it (the baselines). A user the manager has not measured yet has used nothing:
-    their count begins when it first sees them, not with whatever the file kept before."""
-    start = user_state.get("periodStart")
-    if not start:
-        return 0, 0
-    first = day_key(start)
+def _days_traffic(stats: dict, name: str, first: str, before: str | None = None) -> tuple[int, int]:
+    """(up, down) of the days from first on, and before `before` when given."""
     up = down = 0
     days = stats.get("days")
     for day, buckets in (days.items() if isinstance(days, dict) else []):
-        if not isinstance(day, str) or day < first or not isinstance(buckets, dict):
+        if not isinstance(day, str) or day < first or (before is not None and day >= before):
+            continue
+        if not isinstance(buckets, dict):
             continue
         users = buckets.get("user")
         day_up, day_down = _counters(users.get(name) if isinstance(users, dict) else None)
         up += day_up
         down += day_down
+    return up, down
+
+
+def period_traffic(stats: dict, user_state: dict, name: str) -> tuple[int, int]:
+    """(up, down) since the period began: every day from its first, less what that day had
+    before it (the baselines). A user the manager has not measured yet has used nothing:
+    their count begins when it first sees them, not with whatever the file kept before.
+    Days the collector no longer keeps were carried into the state first (carry_period)."""
+    start = user_state.get("periodStart")
+    if not start:
+        return 0, 0
+    until = user_state.get("carriedUntil")
+    if until:
+        up, down = _days_traffic(stats, name, max(day_key(start), day_key(until)))
+        return (up + int(user_state.get("carriedUp", 0) or 0),
+                down + int(user_state.get("carriedDown", 0) or 0))
+    up, down = _days_traffic(stats, name, day_key(start))
     return (max(up - int(user_state.get("baselineUp", 0) or 0), 0),
             max(down - int(user_state.get("baselineDown", 0) or 0), 0))
+
+
+# The collector keeps a year of days (inbound-stats-add.jq: 366); a period that reaches back
+# this far has its older days folded into the state, so a limit that never renews does not
+# come back as they go. Well inside the year: the manager may be down a while.
+CARRY_AFTER_DAYS = 300
+
+
+def carry_period(stats: dict, user_state: dict, name: str, now: float) -> bool:
+    """Fold what the period used before CARRY_AFTER_DAYS ago into carriedUp/Down, the days
+    from carriedUntil on still counted from the file. True when it did."""
+    start = user_state.get("periodStart")
+    if not start:
+        return False
+    cutoff = _local_midnight(datetime.date.fromtimestamp(now) - datetime.timedelta(days=CARRY_AFTER_DAYS))
+    until = user_state.get("carriedUntil")
+    counted_from = max(day_key(start), day_key(until)) if until else day_key(start)
+    if counted_from >= day_key(cutoff):
+        return False
+    up, down = _days_traffic(stats, name, counted_from, before=day_key(cutoff))
+    if until:
+        up += int(user_state.get("carriedUp", 0) or 0)
+        down += int(user_state.get("carriedDown", 0) or 0)
+    else:
+        # The first day's baseline goes with it, as period_traffic takes it off.
+        up = max(up - int(user_state.get("baselineUp", 0) or 0), 0)
+        down = max(down - int(user_state.get("baselineDown", 0) or 0), 0)
+    user_state.update(carriedUp=up, carriedDown=down, carriedUntil=cutoff)
+    return True
 
 
 def used_bytes(stats: dict, user_state: dict, name: str) -> int:
@@ -502,6 +544,8 @@ def roll_period(policy: dict, user_state: dict, now: float) -> bool:
             return moved
         user_state["periodStart"] = end
         user_state["baselineUp"] = user_state["baselineDown"] = 0
+        for key in ("carriedUp", "carriedDown", "carriedUntil"):
+            user_state.pop(key, None)
         moved = True
 
 

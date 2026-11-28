@@ -136,6 +136,35 @@ class Traffic(unittest.TestCase):
         self.assertFalse(policy.roll_period({"trafficPeriod": None}, state, time.time()))
         self.assertEqual(state["baselineUp"], 3)
 
+    def test_a_year_of_days_going_does_not_renew_a_limit(self):
+        # The collector keeps 366 days: what a period that never renews used before that is
+        # carried in the state first, so the user's count does not fall as the days go.
+        def prune(stats, now):
+            keep = policy.day_key(now - 366 * 86400)
+            return {"days": {d: v for d, v in stats["days"].items() if d >= keep}}
+
+        start = midnight(2025, 1, 1) + 3600
+        stats = {"days": {
+            "2025-01-01": {"user": {"a": {"up": 10, "down": 100}}},
+            "2025-06-01": {"user": {"a": {"up": 5, "down": 50}}},
+            "2025-12-01": {"user": {"a": {"up": 1, "down": 1}}},
+        }}
+        state = {"periodStart": start, "baselineUp": 4, "baselineDown": 40}
+        used = policy.used_bytes(stats, state, "a")
+        self.assertEqual(used, 6 + 60 + 5 + 50 + 2)
+        # Nothing to carry yet.
+        self.assertFalse(policy.carry_period(stats, state, "a", midnight(2025, 6, 1)))
+        self.assertNotIn("carriedUntil", state)
+        for now in (midnight(2025, 11, 15), midnight(2026, 3, 1), midnight(2026, 9, 1), midnight(2027, 2, 1)):
+            policy.carry_period(stats, state, "a", now)
+            stats = prune(stats, now)
+            self.assertEqual(policy.used_bytes(stats, state, "a"), used, now)
+        self.assertEqual(stats["days"], {})
+        policy.check_user_state(state)
+        # A renewing period starts over: nothing carried into the next.
+        policy.roll_period({"trafficPeriod": "daily"}, state, midnight(2027, 2, 2))
+        self.assertNotIn("carriedUp", state)
+
     def test_durations(self):
         self.assertEqual(policy.parse_duration("30d"), 30 * 86400)
         self.assertEqual(policy.parse_duration("+12h"), 12 * 3600)

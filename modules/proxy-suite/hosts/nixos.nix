@@ -10,6 +10,9 @@
 let
   cfg = config.services.proxy-suite;
   internal = options.services.proxy-suite.internal;
+  persistedNftInclude = ''
+    include "${cfg.host.runtimeDir}/proxy-suite-nft/*.nft"
+  '';
   inherit (import ./common.nix { inherit lib; })
     forwardWith
     forward
@@ -77,9 +80,21 @@ in
           # proxy-suite's tables that are up, put back in the firewall's own load, whose flush would
           # otherwise drop them (constants.persistedNftDir). An empty glob is no error.
           networking.nftables.ruleset = lib.mkIf config.networking.nftables.enable (
-            lib.mkAfter ''
-              include "${cfg.host.runtimeDir}/proxy-suite-nft/*.nft"
-            ''
+            lib.mkAfter persistedNftInclude
+          );
+          # That line alone would make nixpkgs flush the whole ruleset on every reload (its
+          # default: flushRuleset once `ruleset` is not empty), wiping what proxy-suite does
+          # not persist (per-app marks and holds, until their reloads catch up) and every
+          # other program's tables (Docker, libvirt, Tailscale). The default it would pick
+          # without it, then; each persisted file replaces its own table, flush or not.
+          networking.nftables.flushRuleset = lib.mkIf config.networking.nftables.enable (
+            lib.mkOverride 999 (
+              lib.versionOlder config.system.stateVersion "23.11"
+              || config.networking.nftables.rulesetFile != null
+              || lib.any (
+                text: text != persistedNftInclude && builtins.match "[[:space:]]*" text == null
+              ) options.networking.nftables.ruleset.definitions
+            )
           );
           # A persisted table that no longer loads (a user it names is gone, its store path
           # collected) would fail the whole load: dropped until its unit writes it again.

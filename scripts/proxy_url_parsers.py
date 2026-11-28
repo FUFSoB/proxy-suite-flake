@@ -295,7 +295,7 @@ def _check_transport(transport: str, backend: str, protocol: str) -> str:
     )
     if normalized not in supported:
         raise ValueError(
-            f"unsupported {protocol} transport '{transport}': proxy-suite only maps "
+            f"unsupported {protocol} transport {transport!r}: proxy-suite only maps "
             f"{backend}-documented transports; use raw JSON or another client/core"
         )
     return normalized
@@ -367,9 +367,9 @@ XRAY_FINGERPRINTS = SING_BOX_FINGERPRINTS | {
 def _check_fingerprint(fp: str, backend: str, reality: bool = False) -> str:
     if backend != "xray":
         if fp not in SING_BOX_FINGERPRINTS:
-            raise ValueError(f"unsupported uTLS fingerprint '{fp}': sing-box would refuse to start")
+            raise ValueError(f"unsupported uTLS fingerprint {fp!r}: sing-box would refuse to start")
     elif fp.lower() not in XRAY_FINGERPRINTS or (reality and fp.lower() in ("unsafe", "hellogolang")):
-        raise ValueError(f"unsupported uTLS fingerprint '{fp}': XRay would refuse to start")
+        raise ValueError(f"unsupported uTLS fingerprint {fp!r}: XRay would refuse to start")
     return fp
 
 
@@ -490,10 +490,10 @@ def parse_vless(url: str, tag: str, backend: str = "sing-box") -> dict:
         ob["tls"] = _mk_tls(_server_name(params, host), fp=fp, backend=backend)
         public_key = _require(params, "pbk", "reality")
         if not REALITY_PUBLIC_KEY_RE.fullmatch(public_key):
-            raise ValueError(f"invalid reality pbk '{public_key}': expected a 43-character base64url key")
+            raise ValueError(f"invalid reality pbk {public_key!r}: expected a 43-character base64url key")
         short_id = params.get("sid", "")
         if not REALITY_SHORT_ID_RE.fullmatch(short_id):
-            raise ValueError(f"invalid reality sid '{short_id}': expected up to 16 hex digits, in pairs")
+            raise ValueError(f"invalid reality sid {short_id!r}: expected up to 16 hex digits, in pairs")
         ob["tls"]["reality"] = {
             "enabled": True,
             "public_key": public_key,
@@ -676,7 +676,7 @@ def _nonempty_password(password: str, protocol: str) -> str:
 def _check_ss(method: str, password: str, backend: str) -> None:
     if backend == "xray":
         if method not in SS2022_KEY_BYTES and method.lower() not in XRAY_SS_METHODS:
-            raise ValueError(f"unsupported XRay shadowsocks method '{method}'")
+            raise ValueError(f"unsupported XRay shadowsocks method {method!r}")
     else:
         _one_of(method, SING_BOX_SS_METHODS, "sing-box shadowsocks method")
     if method.lower() != "none":

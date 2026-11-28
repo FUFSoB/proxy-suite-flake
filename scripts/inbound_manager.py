@@ -526,6 +526,8 @@ class Manager:
                     user_state["notified"] = {k: v for k, v in (user_state.get("notified") or {}).items()
                                               if not k.startswith("traffic")}
                     changed = True
+                if user_state is not None and policy.carry_period(stats, user_state, name, now):
+                    changed = True
                 if effective.get("speedLimit") and not self._has_slot(state, name):
                     # With none free, level 0: no speed limit, but the stats a traffic limit needs.
                     changed |= state["slots"].pop(name, None) is not None
@@ -663,6 +665,13 @@ class Manager:
                 ports = self.ban_ports()
             user_ports = ports.get(name) or []
             if not user_ports:
+                # Only on listeners behind a web server or sing-box, where the address XRay
+                # counts is on no socket here: said once, not passed over in silence.
+                unbannable = self.__dict__.setdefault("_unbannable", set())
+                if name not in unbannable:
+                    unbannable.add(name)
+                    _log(f"{name}: over ipLimit ({len(ips)} > {limit}), but on no listener a ban reaches "
+                         "(loopback ones behind a web server, sing-box's); not enforced")
                 continue
             seconds = int((self.config.get("ipLimit") or {}).get("banSeconds", 600))
             for ip in extra:
@@ -1103,15 +1112,25 @@ class Manager:
         if settings.get("updateInterval"):
             headers["profile-update-interval"] = str(settings["updateInterval"])
         if settings.get("supportUrl"):
-            headers["support-url"] = settings["supportUrl"]
+            headers["support-url"] = _header_url(settings["supportUrl"])
         if settings.get("webPageUrl"):
-            headers["profile-web-page-url"] = settings["webPageUrl"]
+            headers["profile-web-page-url"] = _header_url(settings["webPageUrl"])
         return body, headers
 
     def health(self) -> dict:
         return {"ok": True, "lastTick": self.last_tick, "lastError": self.last_error,
                 "netfilter": self.netfilter.enabled, "speedLimits": bool(self.config.get("speedLimits")),
                 "runtime": bool(self.spool)}
+
+
+# Printable ASCII but the space: what a header value may hold as it is.
+_HEADER_SAFE = "".join(chr(c) for c in range(0x21, 0x7F))
+
+
+def _header_url(value) -> str:
+    """A URL for a header: anything else (a line break, a Cyrillic path) percent-encoded, so it
+    neither starts a header of its own nor fails the latin-1 encoding of every response."""
+    return urllib.parse.quote(str(value), safe=_HEADER_SAFE)
 
 
 def _loopback(address: str) -> bool:
@@ -1126,21 +1145,44 @@ class Misses:
     most, with how many came since, so fail2ban sees someone guessing and the journal no flood.
     The token asked for stays out of it."""
 
+    # Past this many addresses a minute the rest share one line: one who walks a whole IPv6
+    # range must cost neither a scan of the table per request nor a journal line each.
+    MAX_ADDRESSES = 4096
+    OTHERS = "other addresses"
+
     def __init__(self, every: float = 60, clock=time.monotonic):
         self.every = every
         self.clock = clock
         self.lock = threading.Lock()
         self.seen: dict[str, tuple[float, int]] = {}
+        self.pruned = float("-inf")
+
+    @staticmethod
+    def key(address: str) -> str:
+        """The address, or its /64 for IPv6: a host's own, as fail2ban would ban it."""
+        try:
+            ip = ipaddress.ip_address(address)
+        except ValueError:
+            return address
+        if ip.version == 6 and ip.ipv4_mapped is None:
+            return str(ipaddress.ip_network(f"{ip}/64", strict=False))
+        return address
 
     def note(self, address: str) -> None:
         now = self.clock()
+        address = self.key(address)
         with self.lock:
+            if address not in self.seen and len(self.seen) >= self.MAX_ADDRESSES:
+                # At most once a minute: dropping what is a minute old frees nothing sooner.
+                if now - self.pruned >= self.every:
+                    self.pruned = now
+                    self.seen = {a: v for a, v in self.seen.items() if now - v[0] < self.every}
+                if len(self.seen) >= self.MAX_ADDRESSES:
+                    address = self.OTHERS
             last, count = self.seen.get(address, (None, 0))
             if last is not None and now - last < self.every:
                 self.seen[address] = (last, count + 1)
                 return
-            if len(self.seen) >= 4096:
-                self.seen = {a: v for a, v in self.seen.items() if now - v[0] < self.every}
             self.seen[address] = (now, 0)
         more = f" ({count} more since the last line)" if count else ""
         _log(f"subscription: unknown token from {address}{more}")
@@ -1375,6 +1417,29 @@ class UnixHTTPServer(socketserver.ThreadingMixIn, socketserver.UnixStreamServer)
 class TCPHTTPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
     daemon_threads = True
     allow_reuse_address = True
+    # The subscriptions' listener takes anyone: past this many connections at once a new one
+    # is closed, so idle ones cannot take every thread (and with them the manager's forks).
+    max_connections = 256
+
+    def __init__(self, *args, **kwargs):
+        self.slots = threading.BoundedSemaphore(self.max_connections)
+        super().__init__(*args, **kwargs)
+
+    def process_request(self, request, client_address):
+        if not self.slots.acquire(blocking=False):
+            self.shutdown_request(request)
+            return
+        try:
+            super().process_request(request, client_address)
+        except BaseException:
+            self.slots.release()
+            raise
+
+    def process_request_thread(self, request, client_address):
+        try:
+            super().process_request_thread(request, client_address)
+        finally:
+            self.slots.release()
 
 
 def _handler(manager: Manager, mode: str, tokens: list[bytes], misses: Misses | None = None):

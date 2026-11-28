@@ -191,6 +191,31 @@ class Steps(unittest.TestCase):
                          [(["198.51.100.7"], {443, 10444}, set()), (["198.51.100.7"], {443, 10444, 10445}, set()),
                           (["198.51.100.7"], {8443}, set())])
 
+    def test_behind_a_web_server_every_connection_goes(self):
+        # nginx's upstream socket comes from loopback, an outside front's or CDN's from it:
+        # no socket names the client, so the switched-off user's sessions go with everyone's.
+        tools = ap.Tools({"xray": "xray", "api": "unix:///run/api.sock", "ss": "ss"}, dry_run=True)
+        ws = vless("ws", [client("u")], port=10000, listen="127.0.0.1")
+        cdn = vless("cdn", [client("v")], port=8443)
+        cdn["streamSettings"]["sockopt"] = {"trustedXForwardedFor": ["CF-Connecting-IP"]}
+        plain = vless("plain", [client("w")], port=443)
+        new = rendering(ws, cdn, plain)
+        self.assertTrue(ap.peerless(new["inbounds"], ws))
+        self.assertTrue(ap.peerless(new["inbounds"], cdn))
+        self.assertFalse(ap.peerless(new["inbounds"], plain))
+        steps = {"restart": [], "rules": None, "outbounds": {"remove": [], "add": []},
+                 "addresses": {"remove": [], "add": []}, "outputs": False,
+                 "users": {"ws": {"remove": ["u"], "add": []}, "cdn": {"remove": ["v"], "add": [], "relevel": ["v"]},
+                           "plain": {"remove": ["w"], "add": []}}}
+        with mock.patch.object(ap, "online_ips", return_value=[]):
+            done = ap.run_steps(tools, steps, new, None)
+        log = "\n".join(tools.log)
+        self.assertIn("ss -K -n -t state established ( sport = :10000 )", log)
+        # A level change alone keeps the sessions; a public listener is cut by address.
+        self.assertNotIn("sport = :8443", log)
+        self.assertNotIn("sport = :443 )\n", log + "\n")
+        self.assertIn("cut every connection to 10000", done)
+
     def test_cut_takes_addresses_as_xray_gives_them(self):
         # IPv6 comes in brackets from statsonlineiplist: "[2001:db8::1]/128" is no ss filter,
         # "[2001:db8::1] . 443" no nft element.

@@ -41,9 +41,12 @@ def _describe(exc: Exception) -> str:
 
 
 # Runs of the backend's own check one subscription may take, and their wall time: past
-# either, what is left goes unchecked rather than dropped.
+# either, what is left is checked once more, as a whole.
 MAX_CHECK_RUNS = 256
 CHECK_BUDGET_SECONDS = 120
+# Past either, what is left is checked whole (one run each for the halves a bisection still
+# holds), in this much more time between them: kept whole or not at all.
+FINAL_CHECK_SECONDS = 30
 
 # Where the backend's refusal names the outbound at fault.
 _XRAY_REFUSED_TAG = re.compile(r"failed to build outbound config with tag (.*?)(?: > |$)", re.MULTILINE)
@@ -63,12 +66,21 @@ class _Checker:
         self.binary = binary
         self.runs = 0
         self.deadline = time.monotonic() + CHECK_BUDGET_SECONDS
+        self.final_deadline = None
 
-    def refused(self, outbounds: list[dict]) -> "int | None":
+    def refused(self, outbounds: list[dict], final: bool = False) -> "int | None":
         """None when the backend takes the batch; else the index of the outbound its error
-        names, or -1 when it names none."""
-        if self.runs >= MAX_CHECK_RUNS or time.monotonic() >= self.deadline:
+        names, or -1 when it names none. `final` is the one run past the budget."""
+        if final:
+            if self.final_deadline is None:
+                self.final_deadline = time.monotonic() + FINAL_CHECK_SECONDS
+            if time.monotonic() >= self.final_deadline:
+                raise _OutOfBudget
+            deadline = self.final_deadline
+        elif self.runs >= MAX_CHECK_RUNS or time.monotonic() >= self.deadline:
             raise _OutOfBudget
+        else:
+            deadline = self.deadline
         self.runs += 1
         if self.kind == "sing-box":
             argv = [self.binary, "check", "-c", "/dev/stdin"]
@@ -82,7 +94,7 @@ class _Checker:
                 input=json.dumps({"outbounds": obs}).encode(),
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.PIPE,
-                timeout=max(self.deadline - time.monotonic(), 1),
+                timeout=max(deadline - time.monotonic(), 1),
                 check=False,
             )
         except subprocess.TimeoutExpired:
@@ -122,11 +134,20 @@ class _Checker:
             try:
                 refused = self.refused(batch)
             except (OSError, _OutOfBudget):
+                # Past the budget the rest stays only if the backend takes it whole: one entry
+                # it refuses would stop its start, every other outbound with it.
+                try:
+                    whole = self.refused(batch, final=True) is None
+                except (OSError, _OutOfBudget):
+                    whole = False
+                if whole:
+                    return batch
                 print(
-                    f"warning: {len(batch)} entries left unchecked: {self.kind}'s check could not finish",
+                    f"warning: skipping {len(batch)} entries: {self.kind}'s check could not finish "
+                    "and refuses them together",
                     file=sys.stderr,
                 )
-                return batch
+                return []
             if refused is None:
                 return batch
             if refused >= 0:

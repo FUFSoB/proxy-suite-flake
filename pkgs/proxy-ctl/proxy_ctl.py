@@ -3650,12 +3650,11 @@ def _subscription_settings(tag):
         pass
     given = declared.get(tag) if isinstance(declared, dict) else None
     if not isinstance(given, dict):
-        try:
-            given = read_json(os.path.join(_runtime_dir("subscription"), tag + SUB_OPTIONS_EXT))
-        except (OSError, ValueError):
-            given = None
+        # The outbounds scope's spool: never through a member's link, FIFO or /dev/zero.
+        given = _read_shared_json(os.path.join(_runtime_dir("subscription"), tag + SUB_OPTIONS_EXT))
     if isinstance(given, dict):
-        agents = [a for a in given.get("userAgent") or [] if isinstance(a, str) and a]
+        agents = given.get("userAgent")
+        agents = [a for a in agents if isinstance(a, str) and a] if isinstance(agents, list) else []
         settings["userAgent"] = agents or settings["userAgent"]
         settings["deviceInfo"] = given.get("deviceInfo") is True
         if isinstance(given.get("intervalSeconds"), int):
@@ -3726,7 +3725,11 @@ def _sub_expires(meta, now=None):
     if expire == 0:
         return "never"
     now = int(time.time()) if now is None else now
-    day = f"{datetime.datetime.fromtimestamp(expire):%Y-%m-%d}"
+    try:
+        day = f"{datetime.datetime.fromtimestamp(expire):%Y-%m-%d}"
+    except (ValueError, OverflowError, OSError):
+        # Whatever the server sent (some send milliseconds), not a date this can show.
+        return str(expire)
     left = expire - now
     if left < 0:
         return f"{day} (expired)"
@@ -5316,7 +5319,12 @@ def _replace_lines(path, keep, extra=()):
     directory is: renamed in by a member, the file is theirs, and nfqws2 appends to it as one
     of the group. Locked against another proxy-ctl; what nfqws2 appended meanwhile,
     unlocked, is carried over before the rename.
+
+    Not where the directory is a link: in a group-writable parent a member can rename one
+    in (zapret2's circular/), and root's lock, temp file and rewrite would land through it.
     """
+    if os.path.islink(os.path.dirname(path) or "."):
+        denied(path, "write")
     with _file_lock(path):
         try:
             old = os.lstat(path) if os.path.lexists(path) else None
@@ -6578,13 +6586,32 @@ def _stop_slice_if_idle(slice_base, anchor_unit, user_svc):
     systemctl("--user", "stop", anchor_unit)
 
 
-def _warn_nscd(route):
-    """nscd (NixOS's default) resolves from its own cgroup, outside the wrapped app's route; a
-    resolver the app asks itself goes through the route's DNS forwarder."""
+def _nss_resolver():
+    """The daemon glibc hands this host's lookups to, which resolves them from its own cgroup:
+    "nscd" (NixOS's default), "systemd-resolved" (nss-resolve, as Fedora and Arch set it up),
+    or None."""
     if os.path.exists(env("NSCD_SOCKET", "/run/nscd/socket")):
+        return "nscd"
+    if os.path.exists(env("RESOLVED_VARLINK_SOCKET", "/run/systemd/resolve/io.systemd.Resolve")):
+        try:
+            with open(env("NSSWITCH_FILE", "/etc/nsswitch.conf"), encoding="utf-8", errors="replace") as f:
+                text = f.read(65536)
+        except OSError:
+            text = ""
+        for line in text.splitlines():
+            words = line.split("#", 1)[0].split()
+            if words and words[0] == "hosts:" and "resolve" in words[1:]:
+                return "systemd-resolved"
+    return None
+
+
+def _warn_nscd(route, where=None):
+    """An NSS daemon (_nss_resolver) resolves outside the wrapped app's route; a resolver the
+    app asks itself goes through the route's DNS forwarder."""
+    if daemon := _nss_resolver():
         print(
-            "warning: nscd answers this host's lookups from outside the wrapped app's cgroup, so "
-            f"names resolve outside route={route}. Apps that ask a resolver themselves (Go "
+            f"warning: {daemon} answers this host's lookups from outside the wrapped app's cgroup, so "
+            f"names resolve outside {where or f'route={route}'}. Apps that ask a resolver themselves (Go "
             "programs, a browser's own resolver or DNS-over-HTTPS) resolve through the route.",
             file=sys.stderr,
         )
@@ -6714,6 +6741,7 @@ def _run_via(tag, label, cmd, route=""):
     if active:
         print(f"warning: {active}.service is active and carries the app already; running it without --via {tag}.", file=sys.stderr)
         _exec(list(cmd))
+    _warn_nscd(route, f"--via {tag}")
     uid = os.getuid()
     # The via unit, which the marking unit cannot name; it goes after the last user's
     # marking (per-app-routing/via.nix), with the profile brought up for it.
@@ -6992,7 +7020,8 @@ def _mitm_all(verb="status"):
 
 def _mitm_ignore(op="list", *domains):
     declared = _mitm_env_list("MITM_IGNORE_HOSTS")
-    saved = [h for h in _mitm_settings().get("ignoreHosts") or [] if isinstance(h, str)]
+    saved = _mitm_settings().get("ignoreHosts")
+    saved = [h for h in saved if isinstance(h, str)] if isinstance(saved, list) else []
     if op == "list" and not domains:
         for host in declared:
             print(f"  {host:<40} declared")
@@ -7011,7 +7040,8 @@ def _mitm_ignore(op="list", *domains):
         die(f"Declared in mitm.ignoreHosts, not added here: {', '.join(kept)}")
 
     def change(settings):
-        have = [h for h in settings.get("ignoreHosts") or [] if isinstance(h, str)]
+        have = settings.get("ignoreHosts")
+        have = [h for h in have if isinstance(h, str)] if isinstance(have, list) else []
         settings["ignoreHosts"] = [h for h in have if h not in hosts] + (hosts if op == "add" else [])
 
     _mitm_edit(change)
@@ -7225,12 +7255,8 @@ def _mitm_addons(quiet=False):
     for name in names:
         if not MITM_ADDON_NAME.fullmatch(name):
             continue
-        try:
-            with open(os.path.join(spool, f"{name}.options.json"), encoding="utf-8") as f:
-                options = json.load(f)
-        except (OSError, ValueError):
-            options = {}
-        loaded[name] = options if isinstance(options, dict) else {}
+        # With mitm.addons.userControl the spool is the mitm scope's: read as read_shared_text.
+        loaded[name] = _read_shared_json(os.path.join(spool, f"{name}.options.json"))
     return loaded
 
 

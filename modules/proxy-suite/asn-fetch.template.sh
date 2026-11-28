@@ -11,8 +11,11 @@ changed=false
 
 # What one system announces, from the ipverse asn-ip dataset: its prefixes as a sing-box
 # source rule set (address lists only, checked as backends parse them, capped), and who it is.
-convert='def v4: test("^[0-9]{1,3}([.][0-9]{1,3}){3}/[0-9]{1,2}\\z");
-  def v6: test("^[0-9a-fA-F:]+/[0-9]{1,3}\\z");
+# No prefix broader than a /8 or an IPv6 /16, which no one system announces: a bad list must
+# not send everything (0.0.0.0/0) direct or into a block.
+convert='def bits: split("/")[1] | tonumber;
+  def v4: test("^[0-9]{1,3}([.][0-9]{1,3}){3}/[0-9]{1,2}\\z") and bits >= 8 and bits <= 32;
+  def v6: test("^[0-9a-fA-F:]+/[0-9]{1,3}\\z") and bits >= 16 and bits <= 128;
   select((.asn | tostring) == $n)
   | ([(.prefixes.ipv4 // [])[] | strings | select(v4)]
      + [(.prefixes.ipv6 // [])[] | strings | select(v6)] | unique | .[:$max]) as $cidrs

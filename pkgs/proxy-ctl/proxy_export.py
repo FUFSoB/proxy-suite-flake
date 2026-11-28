@@ -132,6 +132,23 @@ def portable_sing_box(cfg, only=None, read_local=None):
 
     dropped, warnings = _dropped(exits, keep)
     dropped |= {o["tag"] for o in obs if o["tag"].startswith("proxy-suite-test")}
+    # Endpoints (WireGuard) as outbounds: one to this host's loopback (mitm.udp's tunnel to
+    # mitmproxy, with this host's key) or out an interface of its own goes, rules to it
+    # retargeted below; the rest lose this host's mark.
+    endpoints = []
+    for ep in cfg.get("endpoints") or []:
+        peers = [p for p in ep.get("peers") or [] if isinstance(p, dict)]
+        if ep.get("bind_interface") or (peers and all(LOOPBACK.match(str(p.get("address", ""))) for p in peers)):
+            dropped.add(ep.get("tag"))
+            warnings.append(f"left out {ep.get('tag')}: it leads to this host itself")
+        else:
+            ep = copy.deepcopy(ep)
+            ep.pop("routing_mark", None)
+            endpoints.append(ep)
+    if endpoints:
+        cfg["endpoints"] = endpoints
+    else:
+        cfg.pop("endpoints", None)
 
     obs = [portable_outbound(o) for o in obs if o["tag"] not in dropped]
     groups = {o["tag"]: o for o in obs if o.get("type") in GROUPS}

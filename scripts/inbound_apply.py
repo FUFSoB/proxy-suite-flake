@@ -25,6 +25,7 @@ from __future__ import annotations
 import argparse
 import copy
 import fcntl
+import ipaddress
 import json
 import os
 import subprocess
@@ -249,6 +250,30 @@ def cut(tools: Tools, ips: list[str], tcp_ports: set[int], udp_ports: set[int]) 
         tools.run([nft, "-f", "-"], "dropping UDP of the users cut off", stdin="\n".join(lines) + "\n", check=False)
 
 
+def peerless(inbounds: list[dict], inbound: dict) -> bool:
+    """Whether the sockets on this listener's port are not its clients' own, with no front of
+    this config's to cut them at instead: a web server's upstream on loopback, an outside
+    PROXY-protocol front or CDN. The address XRay counts is then on no socket here."""
+    if front_ports(inbounds, inbound):
+        return False
+    sockopt = (inbound.get("streamSettings") or {}).get("sockopt") or {}
+    if sockopt.get("acceptProxyProtocol") or sockopt.get("trustedXForwardedFor"):
+        return True
+    try:
+        return ipaddress.ip_address(str(inbound.get("listen", "")).strip("[]")).is_loopback
+    except ValueError:
+        return False
+
+
+def sweep(tools: Tools, ports: set[int]) -> None:
+    """Close every TCP connection to these ports: where no socket names the client, the one
+    switched off is only sure to go this way. The others there reconnect once."""
+    ss = tools.config.get("ss")
+    for port in sorted(ports) if ss else ():
+        tools.run([ss, "-K", "-n", "-t", "state", "established", f"( sport = :{port} )"],
+                  f"closing the connections to {port}", check=False)
+
+
 def run_steps(tools: Tools, steps: dict, new: dict, template: dict | None) -> list[str]:
     """Carry out a plan without "restart". What was done, line by line."""
     done = []
@@ -261,11 +286,16 @@ def run_steps(tools: Tools, steps: dict, new: dict, template: dict | None) -> li
                 leaving[email] = online_ips(tools, email)
     tcp_ports: dict[str, set[int]] = {}
     udp_ports: dict[str, set[int]] = {}
+    swept: set[int] = set()
     for tag, change in sorted(steps["users"].items()):
         inbound = by_tag[tag]
         if change["remove"]:
             tools.xray_api("rmu", f"-tag={tag}", *change["remove"], what=f"removing users from {tag}")
             udp = udp_inbound(inbound)
+            # One whose level alone changed keeps their sessions, as on UDP below.
+            gone = [email for email in change["remove"] if email not in change.get("relevel", ())]
+            if gone and not udp and peerless(new.get("inbounds") or [], inbound):
+                swept.add(int(inbound["port"]))
             # Behind another listener's fallback, theirs closes with the client's connection to
             # it, the client's other sessions there too.
             ports = {int(inbound["port"])} | (set() if udp else front_ports(new.get("inbounds") or [], inbound))
@@ -287,6 +317,9 @@ def run_steps(tools: Tools, steps: dict, new: dict, template: dict | None) -> li
         if ips and (tcp_ports.get(email) or udp_ports.get(email)):
             cut(tools, ips, tcp_ports.get(email, set()), udp_ports.get(email, set()))
             done.append(f"cut {email} ({', '.join(ips)})")
+    if swept:
+        sweep(tools, swept)
+        done.append(f"cut every connection to {', '.join(map(str, sorted(swept)))}")
     for tag in steps["outbounds"]["remove"]:
         tools.xray_api("rmo", tag, what=f"removing outbound {tag}")
     if steps["outbounds"]["add"]:

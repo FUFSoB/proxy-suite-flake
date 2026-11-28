@@ -286,7 +286,7 @@ jobs:
           git apply --index "$RUNNER_TEMP/dependency-updates/dependency-updates.patch"
           # The commit takes the whole index, whatever add-paths says: refuse a patch
           # that reaches past the lock file and the Nix files the updates and nix fmt touch.
-          if git diff --cached --name-only | grep -vxE 'flake\.lock|.+\.nix'; then
+          if git diff --cached --name-only --no-renames | grep -vxE 'flake\.lock|.+\.nix'; then
             echo "The patch changes files other than flake.lock and *.nix (above)." >&2
             exit 1
           fi

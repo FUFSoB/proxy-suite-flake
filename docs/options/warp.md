@@ -194,7 +194,7 @@ profile in ` .content `\.
 
 Its operator sees your private key\.
 
-**Type:** null or string\
+**Type:** null or string matching the pattern https://\.+\
 **Default:** `null`\
 **Example:** `"https://valokda-amnezia.vercel.app/api/warp?mode=awg2"`
 

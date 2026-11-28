@@ -470,6 +470,24 @@ class ManagerTest(unittest.TestCase):
             "subscription: unknown token from 203.0.113.7 (4 more since the last line)",
         ])
 
+    def test_a_flood_of_addresses_shares_one_line(self):
+        clock = Clock(1000.0)
+        misses = im.Misses(every=60, clock=clock)
+        with mock.patch.object(im, "_log") as log, mock.patch.object(im.Misses, "MAX_ADDRESSES", 4):
+            for i in range(4):
+                misses.note(f"203.0.113.{i}")
+            for i in range(50):
+                misses.note(f"2001:db8:{i:x}::1")
+            # One /64 is one host, whatever it walks.
+            self.assertEqual(misses.key("2001:db8:0:1::5"), misses.key("2001:db8:0:1::6"))
+            self.assertLessEqual(len(misses.seen), 5)
+            clock.now += 61
+            misses.note("198.51.100.1")
+        self.assertEqual([c.args[0] for c in log.call_args_list][4:], [
+            "subscription: unknown token from other addresses",
+            "subscription: unknown token from 198.51.100.1",
+        ])
+
     # --- export and import ------------------------------------------------------------
 
     def test_export_and_import_into_an_empty_server(self):

@@ -250,6 +250,13 @@ in
         "meta mark 17 meta l4proto { tcp, udp } th dport 53 ip daddr != 192.0.2.53 redirect to :19200"
         perAppRoutingTproxyNftRules;
       assert hasInfix "meta mark 17 ct mark set 17 return" perAppRoutingTproxyNftRules;
+      # What no proxy carries goes unmarked, for the hold to turn away, not into the
+      # loopback route where it would vanish.
+      assert pkgs.lib.hasPrefix "goto app_mark" (
+        pkgs.lib.trim (
+          pkgs.lib.last (splitString "meta l4proto != { tcp, udp } return" (builtins.elemAt chains 1))
+        )
+      );
       true
     )
 

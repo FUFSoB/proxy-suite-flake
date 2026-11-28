@@ -261,8 +261,10 @@ Worth knowing:
 
 - A user switched off by the manager loses their open connections too: TCP ones are closed
   (`ss -K`), UDP ones (Hysteria2, XHTTP over HTTP/3) dropped for a while. Others behind the
-  same address reconnect once. Without the manager, removing a runtime user cuts its TCP
-  connections only.
+  same address reconnect once. On a listener behind a web server, an outside PROXY-protocol
+  front or a CDN, no socket shows the client's address, so every TCP connection to it is
+  closed and the other users there reconnect once. Without the manager, removing a runtime
+  user cuts its TCP connections only.
 - Giving a user a speed limit, or taking it away, changes their XRay level: their TCP
   connections drop once. Their QUIC ones (Hysteria2, XHTTP over HTTP/3) are left alone
   and keep the old level, and so the old limit, until the client reconnects.

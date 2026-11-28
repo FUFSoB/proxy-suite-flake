@@ -38,7 +38,7 @@ let
       # Fallback: a third-party generator registers from abroad and hands the profile back.
       # curl follows HTTPS_PROXY when it is set.
       generate() {
-        body=$(${pkgs.curl}/bin/curl -fsS --max-time 60 --proto-redir =https -A proxy-suite \
+        body=$(${pkgs.curl}/bin/curl -fsS --max-time 60 --proto =https --proto-redir =https -A proxy-suite \
           ${lib.escapeShellArg w.generatorUrl}) || return 1
         case "$body" in
           "[Interface]"*) printf '%s\n' "$body" ;;

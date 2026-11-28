@@ -107,7 +107,13 @@ let
     lib.optionalString (!proxyCfg.ipv6) ''
       ${prefix}meta nfproto ipv6 meta mark set ${toString globalTproxy.fwmark}
     '';
-  perAppTproxyLocalSubnetLines = mkLocalSubnetLines perAppTproxy.localSubnets;
+  # And the rest of what goes there (ICMP and the like), as the reserved ranges do: marked,
+  # it would only meet the loopback route and vanish, a LAN ping included.
+  perAppTproxyLocalSubnetLines =
+    mkLocalSubnetLines perAppTproxy.localSubnets
+    + lib.concatMapStrings (cidr: ''
+      ${ipFamily cidr} daddr ${cidr} meta l4proto != { tcp, udp } return
+    '') perAppTproxy.localSubnets;
 
   # Without ipv6, IPv6 packets are left alone, as if the table were still `ip`.
   tproxyProtocols = "${
@@ -251,6 +257,9 @@ let
                     meta l4proto { tcp, udp } th dport 53 goto app_mark
           ${reservedLines}
           ${perAppTproxyLocalSubnetLines}
+                    # No proxy carries the rest (ICMP and the like): marked, it would vanish
+                    # into the loopback route. Unmarked, the hold turns it away at once.
+                    meta l4proto != { tcp, udp } return
                     goto app_mark
                 }
       ${mkDnsRedirect {

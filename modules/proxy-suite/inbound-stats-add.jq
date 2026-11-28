@@ -6,7 +6,8 @@
 # zero comes without one. Up is what went out towards the destination, down what came
 # back. $online is `statsonlineiplist -all`: each online user's last seen time is kept
 # in .seen, so an offline user still shows when they were last connected. The last 366
-# days are kept.
+# days are kept; the manager carries what a longer period used into its state first
+# (inbound_policy.carry_period).
 #
 # $awg lists the AmneziaWG listeners' peers ({interface, key, tag, user, rx, tx, handshake,
 # endpoint}) with raw interface counters: what grew since the last reading, kept in

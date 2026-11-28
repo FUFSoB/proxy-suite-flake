@@ -15,7 +15,8 @@
 # Prints one "updated <repo>: <old> -> <new>" line per change on stdout; progress
 # and errors go to stderr. A pin whose update fails (no tarball, no vendorHash to read
 # from the build) is put back as it was and printed as a "skipped <name>: <reason>"
-# line instead; the others still go through. `--attrs` lists the flake attrs instead.
+# line instead; the others still go through. A "note <name>: ..." line says a pin's
+# vendorHash is no longer read (nixpkgs caught up). `--attrs` lists the flake attrs instead.
 # `--locked-only` leaves PINS alone (with `--attrs`, lists only LOCKED_PINS' attrs): for
 # a run that moved one locked input and nothing else.
 set -euo pipefail
@@ -123,14 +124,22 @@ set_attr() {
 # Go packages pin a vendorHash that a source bump invalidates: poison it and let
 # the failing build report the real one.
 refresh_vendor_hash() {
-  local file=$1 repo=$2 attr=$3 log got
+  local file=$1 repo=$2 attr=$3 log got before
   [[ "$attr" != "-" ]] || return 0
-  set_attr "$file" "$repo" vendorHash "$FAKE_HASH" || return 0
+  before=$(mktemp)
+  cp "$file" "$before"
+  set_attr "$file" "$repo" vendorHash "$FAKE_HASH" || { rm -f "$before"; return 0; }
   echo "recomputing vendorHash for ${attr}" >&2
   if log=$(nix build --no-link ".#${attr}" 2>&1); then
-    echo "build of ${attr} succeeded with a placeholder vendorHash" >&2
-    return 1
+    # Built with the placeholder: nothing reads this vendorHash. pkgs/xray.nix steps aside
+    # for nixpkgs' own once that has caught up; the override is then left to drop by hand,
+    # not reported as a failed pin every run.
+    mv "$before" "$file"
+    echo "build of ${attr} does not use its vendorHash; kept it as it was" >&2
+    echo "note ${repo:-$attr}: builds without its pinned vendorHash (nixpkgs caught up?): its override in ${file} may go"
+    return 0
   fi
+  rm -f "$before"
   got=$(grep -oE 'sha256-[A-Za-z0-9+/]{43}=' <<<"$log" | grep -vxF "$FAKE_HASH" | tail -n1)
   if [[ -z "$got" ]]; then
     echo "could not extract vendorHash for ${attr}:" >&2
