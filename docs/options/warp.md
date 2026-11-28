@@ -51,6 +51,10 @@ Part of the [proxy-suite options reference](./index.md).
     - [s2](#services-proxy-suite-warp-obfuscation-s2)
     - [s3](#services-proxy-suite-warp-obfuscation-s3)
     - [s4](#services-proxy-suite-warp-obfuscation-s4)
+  - reregister
+    - [enable](#services-proxy-suite-warp-reregister-enable)
+    - [after](#services-proxy-suite-warp-reregister-after)
+    - [interval](#services-proxy-suite-warp-reregister-interval)
 
 <a id="services-proxy-suite-warp-enable"></a>
 ## services\.proxy-suite\.warp\.enable
@@ -446,3 +450,36 @@ Transport-message padding (S4)\.
 
 **Type:** null or (unsigned integer, meaning >=0)\
 **Default:** `null`
+
+<a id="services-proxy-suite-warp-reregister-enable"></a>
+## services\.proxy-suite\.warp\.reregister\.enable
+
+Register a WARP device anew when every device has been down (by the failover
+group’s tests, IPv4 included) for ` after ` minutes: the one down longest, with a
+fresh wgcf account, key and address, then restart what reads its profile\. A
+registration that does not finish within five minutes is dropped, and the device
+keeps its previous one\. The previous account and profile stay next to the new ones
+as ` *.previous `\.
+
+Needs two or more devices (` instances ` or ` devices `) registered with wgcf, and
+` asOutbound `\.
+
+**Type:** boolean\
+**Default:** `false`
+
+<a id="services-proxy-suite-warp-reregister-after"></a>
+## services\.proxy-suite\.warp\.reregister\.after
+
+Minutes every WARP device has to have been down before one is registered anew\.
+
+**Type:** positive integer, meaning >0\
+**Default:** `30`
+
+<a id="services-proxy-suite-warp-reregister-interval"></a>
+## services\.proxy-suite\.warp\.reregister\.interval
+
+Minutes at least between two re-registrations, a failed one included, so a WARP that
+stays down for hours does not churn through Cloudflare accounts\.
+
+**Type:** positive integer, meaning >0\
+**Default:** `60`

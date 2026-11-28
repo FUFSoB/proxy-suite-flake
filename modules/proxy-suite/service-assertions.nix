@@ -287,6 +287,16 @@ let
     (requireEnabled (
       cfg.warp.enable && cfg.warp.asOutbound != null
     ) proxyEnabled "proxy-suite: warp.asOutbound requires proxy.enable = true")
+    # It reads the failover group's verdicts on the devices, so there has to be one.
+    (requireEnabled (cfg.warp.enable && cfg.warp.reregister.enable)
+      (
+        cfg.warp.asOutbound != null
+        && derived.outboundGroupsWatch
+        && derived.warpCfg.grouped
+        && derived.warpCfg.autoRegister
+      )
+      "proxy-suite: warp.reregister needs two or more WARP devices, one of them registered with wgcf, as an outbound (warp.asOutbound) of the sing-box backend"
+    )
     (requireEnabled
       (
         cfg.warp.enable

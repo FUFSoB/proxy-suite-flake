@@ -523,6 +523,11 @@ telegram, google, cloudflare, private and the like (pkgs/sing-geoip-extended.nix
     obfuscation = ‹the Amnezia WARP preset (modules/proxy-suite/warp-obfuscation.nix): Jc 4, Jmin 40,
 Jmax 70, S1 = S2 = 0, H1-H4 = 1-4 and an I1 packet that reads as a QUIC Initial
 ›;
+    reregister = {
+      after = 30;
+      enable = false;
+      interval = 60;
+    };
   };
   whitelistBypass = {
     creators = { };

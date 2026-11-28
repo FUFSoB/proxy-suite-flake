@@ -168,6 +168,35 @@ in
       };
     };
 
+    reregister = {
+      enable = mkEnableOption "" // {
+        description = ''
+          Register a WARP device anew when every device has been down (by the failover
+          group's tests, IPv4 included) for `after` minutes: the one down longest, with a
+          fresh wgcf account, key and address, then restart what reads its profile. A
+          registration that does not finish within five minutes is dropped, and the device
+          keeps its previous one. The previous account and profile stay next to the new ones
+          as `*.previous`.
+
+          Needs two or more devices (`instances` or `devices`) registered with wgcf, and
+          `asOutbound`.
+        '';
+      };
+      after = mkOption {
+        type = types.ints.positive;
+        default = 30;
+        description = "Minutes every WARP device has to have been down before one is registered anew.";
+      };
+      interval = mkOption {
+        type = types.ints.positive;
+        default = 60;
+        description = ''
+          Minutes at least between two re-registrations, a failed one included, so a WARP that
+          stays down for hours does not churn through Cloudflare accounts.
+        '';
+      };
+    };
+
     asAmneziaWg = mkOption {
       type = types.bool;
       default = false;

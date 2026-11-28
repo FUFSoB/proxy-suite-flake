@@ -97,6 +97,84 @@ let
     "interface"
   ];
   deviceTags = map (d: d.tag) w.devices;
+
+  # warp.reregister: when proxy-suite-outbound-groups has had every device down for `after`
+  # minutes, the one down longest gets a new wgcf account through its own registration unit.
+  rr = w.reregister;
+  reregisterEnabled = rr.enable && w.grouped && w.asOutbound != null && w.autoRegister;
+  reregisterDevices = lib.filter (d: d.autoRegister) w.devices;
+  # What reads a device's profile as it starts, and so has to start again for a new one.
+  profileReaders =
+    d:
+    lib.optional (w.asAmneziaWg || viaAmneziaWg) "proxy-suite-awg-${d.tag}.service"
+    ++ lib.optional (w.asOutbound == "singBox") "${d.tunnelUnit}.service";
+  inherit (derived.constants) systemctl;
+  coreutils = "${pkgs.coreutils}/bin";
+  registrationFiles = "wgcf-account.toml wgcf-profile.conf";
+  reregisterScript = pkgs.writeShellScript "proxy-suite-warp-reregister" ''
+    set -euo pipefail
+    state=${lib.escapeShellArg "${derived.constants.runtimeDir}/proxy-suite-outbound-groups/groups-state.json"}
+    stamp="$STATE_DIRECTORY/last"
+    now=$(${coreutils}/date +%s)
+    [[ -r $state ]] || exit 0
+
+    last=0
+    [[ -s $stamp ]] && read -r last < "$stamp" || true
+    [[ $last =~ ^[0-9]+$ ]] || last=0
+    (( now - last >= ${toString (rr.interval * 60)} )) || exit 0
+
+    # "<tag> <minutes every device has been down>", or nothing: a device up or unknown, or a
+    # watcher that has not written for five minutes (stopped, or the proxy with it).
+    pick=$(${pkgs.jq}/bin/jq -r --argjson now "$now" --argjson after ${toString (rr.after * 60)} \
+      --argjson tags ${lib.escapeShellArg (builtins.toJSON deviceTags)} \
+      --argjson own ${lib.escapeShellArg (builtins.toJSON (map (d: d.tag) reregisterDevices))} '
+        (.members // {}) as $m
+        | select($now - (.updated // 0) < 300)
+        | select(all($tags[]; $m[.].up == false))
+        | ($now - ([$tags[] | $m[.].since // $now] | max)) as $down
+        | select($down >= $after)
+        | "\([$own[] | {tag: ., since: ($m[.].since // $now)}] | min_by(.since) | .tag) \($down / 60 | floor)"
+      ' "$state" 2>/dev/null) || exit 0
+    [[ -n $pick ]] || exit 0
+    read -r tag minutes <<< "$pick"
+
+    case $tag in
+    ${lib.concatMapStrings (d: ''
+      ${lib.escapeShellArg d.tag})
+          dir=${lib.escapeShellArg "${derived.constants.stateDir}/${d.stateSubdir}"}
+          unit=${lib.escapeShellArg "${d.registerUnit}.service"}
+          readers=(${lib.escapeShellArgs (profileReaders d)})
+          ;;
+    '') reregisterDevices}
+      *) exit 0 ;;
+    esac
+
+    echo "proxy-suite: every WARP device has been down for $minutes minutes; registering $tag anew" >&2
+    # Before trying: a failed registration counts towards the interval as well.
+    printf '%s\n' "$now" > "$stamp"
+    cd -- "$dir"
+    # Renames only: a symlink left in the service user's directory is moved, never followed.
+    for f in ${registrationFiles}; do
+      if [[ -e $f || -L $f ]]; then ${coreutils}/mv -fT -- "$f" "$f.previous"; fi
+    done
+    ${systemctl} restart "$unit"
+    for _ in {1..60}; do
+      [[ -s wgcf-profile.conf ]] && break
+      ${coreutils}/sleep 5
+    done
+    if [[ ! -s wgcf-profile.conf ]]; then
+      echo "proxy-suite: WARP device $tag did not register within five minutes; it keeps its previous registration" >&2
+      ${systemctl} stop "$unit"
+      for f in ${registrationFiles}; do
+        if [[ -e $f.previous || -L $f.previous ]]; then ${coreutils}/mv -fT -- "$f.previous" "$f"; fi
+      done
+      # Finds the profile there and is done at once.
+      ${systemctl} start "$unit"
+      exit 1
+    fi
+    if (( ''${#readers[@]} )); then ${systemctl} try-restart "''${readers[@]}"; fi
+    echo "proxy-suite: WARP device $tag registered anew; the previous registration is kept as *.previous in $dir" >&2
+  '';
 in
 {
   # One AmneziaWG profile per device, named after it.
@@ -126,8 +204,45 @@ in
     };
   };
 
+  services.proxy-suite.internal.timers = lib.mkIf reregisterEnabled {
+    proxy-suite-warp-reregister = {
+      description = "proxy-suite - check whether every WARP device is down";
+      wantedBy = [ "timers.target" ];
+      timerConfig = {
+        OnActiveSec = "5min";
+        OnUnitActiveSec = "5min";
+      };
+    };
+  };
+
   services.proxy-suite.internal.services = lib.mkMerge (
-    map (
+    lib.optional reregisterEnabled {
+      proxy-suite-warp-reregister = {
+        description = "proxy-suite - register a WARP device anew when every one has been down a while";
+        after = [ "proxy-suite-outbound-groups.service" ];
+        serviceConfig = {
+          Type = "oneshot";
+          ExecStart = reregisterScript;
+          # Waits up to five minutes for the registration, and as long again to fall back.
+          TimeoutStartSec = "15min";
+          StateDirectory = "proxy-suite/warp-reregister";
+          StateDirectoryMode = "0700";
+          UMask = "0077";
+          NoNewPrivileges = true;
+          PrivateTmp = true;
+          ProtectSystem = "full";
+          ProtectHome = true;
+          ProtectClock = true;
+          ProtectHostname = true;
+          ProtectKernelLogs = true;
+          ProtectKernelModules = true;
+          RestrictRealtime = true;
+          RestrictSUIDSGID = true;
+          LockPersonality = true;
+        };
+      };
+    }
+    ++ map (
       d:
       lib.mkMerge [
         (lib.mkIf (w.asOutbound == "singBox") {

@@ -129,6 +129,24 @@ let
     };
   };
   instancesCfg = instances.config.services.proxy-suite;
+  # Re-registration when every device is down: a timer, and a unit that knows each device's
+  # registration unit, state dir and the units reading its profile.
+  reregister = mkProxySuite {
+    enable = true;
+    amneziaWg.enable = true;
+    proxy.enable = true;
+    warp = {
+      enable = true;
+      asOutbound = "interface";
+      instances = 2;
+      reregister = {
+        enable = true;
+        after = 20;
+        interval = 90;
+      };
+    };
+  };
+  reregisterScript = generated.readDerivation reregister.config.systemd.services.proxy-suite-warp-reregister.serviceConfig.ExecStart;
   devices = mkFixture "sing-box" {
     asOutbound = "singBox";
     devices = {
@@ -234,6 +252,32 @@ let
         autostart = true;
       };
       proxy.enable = true;
+    }
+    # reregister reads the failover group of two or more devices: one has none.
+    {
+      enable = true;
+      amneziaWg.enable = true;
+      proxy.enable = true;
+      warp = {
+        enable = true;
+        asOutbound = "interface";
+        reregister.enable = true;
+      };
+    }
+    # Nor can it register a device that has its configFile.
+    {
+      enable = true;
+      amneziaWg.enable = true;
+      proxy.enable = true;
+      warp = {
+        enable = true;
+        asOutbound = "interface";
+        devices = {
+          a.configFile = profile;
+          b.configFile = "/run/secrets/warp-b.conf";
+        };
+        reregister.enable = true;
+      };
     }
     # Tag collision with a declared outbound.
     {
@@ -480,6 +524,43 @@ in
       # a has the configFile, so only b registers.
       assert !(devices.config.systemd.services ? proxy-suite-warp);
       assert devices.config.systemd.services ? proxy-suite-warp-register-b;
+      true
+    )
+    # Off by default; on, a five-minute timer and a oneshot per check.
+    (
+      assert !(instances.config.systemd.services ? proxy-suite-warp-reregister);
+      assert !(instances.config.systemd.timers ? proxy-suite-warp-reregister);
+      assert
+        reregister.config.systemd.timers.proxy-suite-warp-reregister.timerConfig.OnUnitActiveSec == "5min";
+      assert
+        reregister.config.systemd.services.proxy-suite-warp-reregister.serviceConfig.Type == "oneshot";
+      assert
+        reregister.config.systemd.services.proxy-suite-warp-reregister.serviceConfig.StateDirectory
+        == "proxy-suite/warp-reregister";
+      true
+    )
+    # Every device down for `after` minutes, `interval` minutes apart, read from the watcher.
+    (
+      assert hasInfix "/proxy-suite-outbound-groups/groups-state.json" reregisterScript;
+      assert hasInfix "--argjson after 1200 " reregisterScript;
+      assert hasInfix "(( now - last >= 5400 ))" reregisterScript;
+      assert hasInfix (escapeShellArg (
+        builtins.toJSON [
+          "warp-1"
+          "warp-2"
+        ]
+      )) reregisterScript;
+      true
+    )
+    # Each device: its own registration unit, its state dir (warp-1 the single device's), and its
+    # AmneziaWG interface restarted onto the new profile.
+    (
+      assert hasInfix "dir=/var/lib/proxy-suite/warp\n" reregisterScript;
+      assert hasInfix "unit=proxy-suite-warp.service\n" reregisterScript;
+      assert hasInfix "readers=(proxy-suite-awg-warp-1.service)" reregisterScript;
+      assert hasInfix "dir=/var/lib/proxy-suite/warp/warp-2\n" reregisterScript;
+      assert hasInfix "unit=proxy-suite-warp-register-warp-2.service\n" reregisterScript;
+      assert hasInfix "readers=(proxy-suite-awg-warp-2.service)" reregisterScript;
       true
     )
   ]
