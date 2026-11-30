@@ -6,7 +6,7 @@
 { pkgs }:
 
 let
-  version = "1.0.7";
+  version = "1.0.8";
 in
 pkgs.stdenv.mkDerivation {
   pname = "zapret2";
@@ -16,7 +16,7 @@ pkgs.stdenv.mkDerivation {
     owner = "bol-van";
     repo = "zapret2";
     tag = "v${version}";
-    hash = "sha256-E13/+dXCAdOV+HTv4rx+aTQIigd35dcpRWHgMRvG0PM=";
+    hash = "sha256-fUQUQaguye2+Ljq9Z3sp/D7QRfa5zTmboaS6nHQAw7o=";
   };
 
   nativeBuildInputs = [ pkgs.pkg-config ];
