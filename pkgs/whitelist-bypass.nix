@@ -5,13 +5,13 @@
 
 pkgs.buildGo126Module (finalAttrs: {
   pname = "whitelist-bypass";
-  version = "0.5.1";
+  version = "0.5.2";
 
   src = pkgs.fetchFromGitHub {
     owner = "kulikov0";
     repo = "whitelist-bypass";
     rev = "v${finalAttrs.version}";
-    hash = "sha256-N6Grx65kLnd4LKUkZI85EeCZS3KnOmZ9gujWKx13mAo=";
+    hash = "sha256-HEIkcUv54xiHinc4iX0IN9PlaNZtTiHEAnAOWGegfgE=";
   };
   vendorHash = "sha256-zKQzcfYdjKfpsyVgTTRdT0AFGqZQMtStpdVyCrojltE=";
 
