@@ -473,6 +473,8 @@ class GroupWatchTest(EnvTest):
         self.nows = {"warp": "warp-1", "proxy": "warp"}
         self.calls = []
         self.clock = [0.0]
+        # Open connections, as the Clash API lists them: the exit first in the chain.
+        self.connections = []
         self.patch("_group_nows", lambda: dict(self.nows))
         self.watch = ctl.GroupWatch(clash=self.clash, clock=lambda: self.clock[0], wall=lambda: 1000.0)
         self.inventory = {
@@ -490,7 +492,21 @@ class GroupWatchTest(EnvTest):
         if method == "PUT":
             self.nows[urllib.parse.unquote(path.split("/")[2])] = body["name"]
             return 204, None
+        if method == "GET" and path == "/connections":
+            return 200, {"connections": [dict(c) for c in self.connections]}
+        if method == "DELETE" and path.startswith("/connections/"):
+            gone = urllib.parse.unquote(path.split("/")[2])
+            self.connections = [c for c in self.connections if c["id"] != gone]
+            return 204, None
         return 200, {}
+
+    def connect(self, *chains):
+        """One open connection per chain, given entry first ("proxy", "warp", "warp-1")."""
+        for chain in chains:
+            self.connections.append({"id": f"c{len(self.connections)}", "chains": list(reversed(chain))})
+
+    def open_through(self):
+        return sorted(">".join(reversed(c["chains"])) for c in self.connections)
 
     def step(self, seconds=30, hinted=()):
         self.clock[0] += seconds
@@ -524,6 +540,41 @@ class GroupWatchTest(EnvTest):
         self.working["warp-1"] = True
         self.step(), self.step()
         self.assertEqual(lines(self.step), ["warp-1: up again", "warp: warp-2 -> warp-1"])
+
+    def test_only_a_failed_members_connections_are_closed(self):
+        self.step(0)
+        self.connect(("proxy", "warp", "warp-1"), ("proxy", "warp", "warp-1"), ("proxy", "de"))
+        self.working["warp-1"] = False
+        err = run(self.step, 1, ["warp-1"])[2]
+        self.assertEqual(self.nows["warp"], "warp-2")
+        # Its clients reconnect through warp-2; what never went through it stays.
+        self.assertEqual(self.open_through(), ["proxy>de"])
+        self.assertIn("warp: closed 2 connections still through warp-1", err)
+        # Failback: warp-2 works, so what it carries stays where it is.
+        self.connect(("proxy", "warp", "warp-2"))
+        self.working["warp-1"] = True
+        self.step(), self.step()
+        self.assertEqual(self.step(), [("warp", "warp-1")])
+        self.assertEqual(self.open_through(), ["proxy>de", "proxy>warp>warp-2"])
+        # Until warp-2 goes down in turn, holding them: the group is elsewhere, so they go.
+        self.connect(("proxy", "warp", "warp-1"))
+        self.working["warp-2"] = False
+        self.assertEqual(self.step(1, hinted=["warp-2"]), [])
+        self.assertEqual(self.open_through(), ["proxy>de", "proxy>warp>warp-1"])
+
+    def test_with_nowhere_to_go_connections_stay(self):
+        self.step(0)
+        self.connect(("proxy", "warp", "warp-1"))
+        self.working["warp-1"] = self.working["warp-2"] = False
+        self.step(1, hinted=["warp-1", "warp-2"])
+        self.assertEqual(self.nows["warp"], "warp-1")
+        self.assertEqual(self.open_through(), ["proxy>warp>warp-1"])
+        # warp-2 is back: the group moves, and warp-1's connections go with the move.
+        self.working["warp-2"] = True
+        for _ in range(3):
+            self.step()
+        self.assertEqual(self.nows["warp"], "warp-2")
+        self.assertEqual(self.open_through(), [])
 
     def test_a_hint_moves_at_once(self):
         self.step(0)
@@ -581,11 +632,12 @@ class GroupWatchTest(EnvTest):
         self.assertTrue(any(p.startswith("/group/warp/delay") for _, p in self.calls))
         self.assertFalse(any(m == "PUT" for m, _ in self.calls))
 
-    def mark_no_ipv4(self, tag, mtime=None):
+    def mark_no_ipv4(self, tag, mtime=None, passes=""):
         directory = self.path("proxy-suite-outbound-groups/no-ipv4")
         os.makedirs(directory, exist_ok=True)
         os.chmod(directory, 0o755)
-        open(os.path.join(directory, tag), "w").close()
+        with open(os.path.join(directory, tag), "w") as f:
+            f.write(passes)
         os.utime(os.path.join(directory, tag), (mtime or 1000.0, mtime or 1000.0))
         return os.path.join(directory, tag)
 
@@ -606,6 +658,26 @@ class GroupWatchTest(EnvTest):
         self.assertIn("warp-1: IPv4 through it again", run(self.step)[2])
         self.assertEqual(self.step(), [])
         self.assertEqual(self.step(), [("warp", "warp-1")])
+
+    def test_with_every_member_down_one_whose_ipv4_is_back_is_taken(self):
+        # warp-2 lost IPv4 first, warp-1 (the one in use) after it; warp-2's new session
+        # brought it back, and its mark waits out the ten minutes.
+        self.step(0)
+        self.connect(("proxy", "warp", "warp-1"))
+        self.mark_no_ipv4("warp-2", passes="0")
+        self.mark_no_ipv4("warp-1", passes="0")
+        self.step(1, hinted=["warp-1", "warp-2"])
+        self.assertEqual(self.nows["warp"], "warp-1")
+        # Back for fewer probes than it takes to be up: not yet.
+        self.mark_no_ipv4("warp-2", passes=str(ctl.GROUP_PASSES_UP - 1))
+        self.assertEqual(self.step(), [])
+        self.mark_no_ipv4("warp-2", passes=str(ctl.GROUP_PASSES_UP))
+        self.assertEqual(self.step(), [("warp", "warp-2")])
+        self.assertEqual(self.open_through(), [])
+        # Once there it stays while both are out, warp-1's IPv4 back as well or not.
+        self.mark_no_ipv4("warp-1", passes="5")
+        self.assertEqual(self.step(), [])
+        self.assertEqual(self.nows["warp"], "warp-2")
 
     def test_no_ipv4_marks_count_only_when_fresh_and_ours(self):
         self.assertFalse(self.watch.no_ipv4("warp-1"))

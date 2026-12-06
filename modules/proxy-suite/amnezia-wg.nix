@@ -860,14 +860,18 @@ let
   # a new port.
   #
   # An outbound interface also fetches proxy.urlTest.url over IPv4 through the tunnel, since a
-  # peer can keep rekeying while carrying no traffic. After three misses the peer is re-added
-  # for a fresh session (a new port alone keeps the old one), at most once in five minutes.
+  # peer can keep rekeying while carrying no traffic. After two misses the peer is re-added
+  # for a fresh session (a new port alone keeps the old one), at most once in two minutes.
+  # With WARP that is what brings IPv4 back: on 2026-12-06 both devices lost it at once, and
+  # each had it again within seconds of its new session, while one that did not help was
+  # followed by another only five minutes later.
   #
   # proxy-suite-outbound-groups' own test may go out over IPv6 (WARP prefers it) and pass with
   # IPv4 gone, so after two misses the watchdog marks the outbound in no-ipv4/, which takes it
   # out of its failover groups. A fresh session tends to carry IPv4 for a few minutes only, so
   # the mark stays until IPv4 has worked for ten minutes straight; a group with failback would
-  # otherwise come back, and cut every connection, each time.
+  # otherwise come back each time, and the connections it then opens there be cut with the
+  # next loss.
   mkWatchdog =
     spec:
     let
@@ -912,16 +916,18 @@ let
           probe_egress=0
           [[ -n $(${pkgs.iproute2}/bin/ip -4 -o addr show dev "$interface") ]] && probe_egress=1
           misses=0
-          last_session=-300
+          last_session=-120
           # The mark is refreshed every probe while it stands; one left by an earlier run is void.
           no_ipv4_mark="${runtimeDir}/proxy-suite-outbound-groups/no-ipv4/$profile_name"
           ${pkgs.coreutils}/bin/rm -f -- "$no_ipv4_mark"
           no_ipv4=0
           ipv4_passes=0
+          # In it, the probes in a row that have had IPv4 again (0 while it is gone): with every
+          # member of a group down, the watcher takes one whose IPv4 is back over one without.
           mark_no_ipv4() {
             # Root's directory, and the watcher's: it comes and goes with that unit.
             [[ -d ''${no_ipv4_mark%/*} && ! -L ''${no_ipv4_mark%/*} ]] || return 0
-            ${pkgs.coreutils}/bin/touch -- "$no_ipv4_mark" 2>/dev/null || true
+            printf '%d\n' "$ipv4_passes" 2>/dev/null > "$no_ipv4_mark" || true
           }
         ''}
         stale=0
@@ -945,9 +951,14 @@ let
                 echo "proxy-suite: AmneziaWG profile '$profile_name' has carried IPv4 for ten minutes; failover groups may use it again" >&2
                 no_ipv4=0
                 ${pkgs.coreutils}/bin/rm -f -- "$no_ipv4_mark"
+              elif (( no_ipv4 )); then
+                mark_no_ipv4
               fi
             else
               ipv4_passes=0
+              if (( no_ipv4 )); then
+                mark_no_ipv4
+              fi
               if (( ++misses == 1 )); then
                 hint
               elif (( !no_ipv4 )); then
@@ -956,7 +967,7 @@ let
                 mark_no_ipv4
                 hint
               fi
-              if (( misses >= 3 && SECONDS - last_session >= 300 )); then
+              if (( misses >= 2 && SECONDS - last_session >= 120 )); then
                 echo "proxy-suite: AmneziaWG profile '$profile_name' carries no IPv4 past its peer; starting a new session" >&2
                 new_session
                 misses=0

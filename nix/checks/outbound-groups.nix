@@ -49,7 +49,9 @@ in
       assert builtins.elem "proxy-suite-socks.service" unit.bindsTo;
       assert pkgs.lib.hasInfix "proxy groups watch" unit.serviceConfig.ExecStart;
       assert pkgs.lib.hasInfix ''"outbounds":["primary","second"]'' script;
-      assert pkgs.lib.hasInfix "interrupt_exist_connections:true" script;
+      # A switch keeps open connections: the watcher closes a failed member's, not sing-box
+      # every one, a failback's included.
+      assert !(pkgs.lib.hasInfix "interrupt_exist_connections" script);
       # A chain may go through a group: the detour stage takes the group names as hops.
       assert pkgs.lib.hasInfix "--argjson declared '[\"pool\"]'" script;
       true

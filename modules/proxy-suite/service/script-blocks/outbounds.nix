@@ -1118,7 +1118,8 @@ let
         else if selectionMode == "failover" then
           ''
             # Every tag, so a pin reaches any of them live; proxy-suite-outbound-groups moves
-            # it along the selectable ones, cutting what the failed one still carried.
+            # it along the selectable ones and cuts what a failed one still carried, itself:
+            # the selector keeps open connections on a switch, so a failback cuts nothing.
             TAGS=$(${jq} '[.[].tag]' <<< "$OUTBOUNDS_JSON")
             DEFAULT_TAG="$PINNED_OUTBOUND"
             if [ -z "$DEFAULT_TAG" ]; then
@@ -1135,7 +1136,7 @@ let
               WRAPPER=$(${jq} -n \
                 --slurpfile tags <(printf '%s' "$TAGS") \
                 --arg default "$DEFAULT_TAG" \
-                '{type:"selector",tag:"proxy",outbounds:$tags[0],default:$default,interrupt_exist_connections:true}')
+                '{type:"selector",tag:"proxy",outbounds:$tags[0],default:$default}')
             fi
             OUTBOUNDS_JSON=$(${jq} --slurpfile w <(printf '%s' "$WRAPPER") '$w + .' <<< "$OUTBOUNDS_JSON")
           ''

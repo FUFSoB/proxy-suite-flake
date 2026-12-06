@@ -107,9 +107,11 @@ def glob_regex: "^" + (gsub("(?<c>[.+^$()\\[\\]{}|\\\\])"; "\\\(.c)") | gsub("\\
           {type: "urltest", tag: $g, outbounds: $usable, url: $url, interval: $every, tolerance: $tolerance}
         else
           # A pin holds any strategy, as the top-level pin does: a selector the Clash API switches.
+          # A switch keeps open connections where they are (interrupt_exist_connections would
+          # close every one, a failback's off a member that works too): the watcher closes
+          # those of a member that went down itself.
           {type: "selector", tag: $g, outbounds: $picks,
            default: (if $pinned != "" then $pinned else $usable[0] end)}
-          + (if $cfg.strategy == "failover" then {interrupt_exist_connections: true} else {} end)
         end]
   )) as $built
 

@@ -38,7 +38,8 @@ Failover is driven by `proxy-suite-outbound-groups`, which tests the members eve
 failed tests in a row. Watchdogs that already watch a tunnel (the AmneziaWG watchdog, the
 sing-box WARP tunnel) tell it at the first sign of trouble, so their outbounds are dropped
 within seconds. Connections still open on the dropped member are cut, so clients reconnect
-through the next one.
+through the next one. Going back to an earlier member on failback cuts nothing: connections
+already open on the member it leaves, which works, stay there until they end.
 
 Groups need the sing-box or hybrid backend. The TUN instances of sing-box have no Clash API,
 so there a failover group works as `urltest`.

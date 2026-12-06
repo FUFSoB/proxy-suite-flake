@@ -2626,6 +2626,11 @@ class GroupWatch:
     earlier member once it is up; without, it stays until its member goes down. Pinned groups
     are left alone. urltest groups are sing-box's to move; a hint only makes them test now.
 
+    Switching only steers new connections (the selectors keep what is open). What a member
+    that went down still carries through a group is closed through the Clash API once the
+    group has moved off it, so its clients reconnect through the new one; going back to an
+    earlier member on failback closes nothing, since the one it leaves still works.
+
     The test URL goes out over IPv6 where the outbound prefers it (WARP does), so it cannot
     tell that IPv4 stopped, and with it every client that hands over an IPv4 address. The
     AmneziaWG watchdog probes IPv4 itself: while it keeps a mark in no-ipv4/, a directory only
@@ -2641,6 +2646,7 @@ class GroupWatch:
         self.due = {}  # group -> clock time of its next test
         self.seen_hints = {}  # tag -> hint file mtime already acted on
         self.without_ipv4 = set()  # tags whose no-ipv4 mark was in force at their last test
+        self.went_down = set()  # tags that went down in this step
 
     @staticmethod
     def watched(inventory):
@@ -2691,6 +2697,19 @@ class GroupWatch:
             return False
         return self.wall() - f.st_mtime <= GROUP_NO_IPV4_FRESH
 
+    def ipv4_back(self, tag):
+        """Whether tag, out by its no-IPv4 mark, has had IPv4 again on its watchdog's last
+        GROUP_PASSES_UP probes: the mark holds the passes in a row it counts towards lifting it."""
+        if not self.no_ipv4(tag):
+            return False
+        try:
+            fd = os.open(os.path.join(_groups_dir(), "no-ipv4", tag), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+            with os.fdopen(fd, "rb") as f:
+                text = f.read(16).strip()
+        except OSError:
+            return False
+        return text.isdigit() and int(text) >= GROUP_PASSES_UP
+
     def test(self, tag, url):
         marked = self.no_ipv4(tag)
         if marked != (tag in self.without_ipv4):
@@ -2717,6 +2736,7 @@ class GroupWatch:
                 print(f"{tag}: test failed ({h['misses']}/{1 if hinted else GROUP_MISSES_DOWN}{', after a hint' if hinted else ''})", file=sys.stderr)
             if h["up"] and (hinted or h["misses"] >= GROUP_MISSES_DOWN):
                 h["up"], h["since"] = False, self.wall()
+                self.went_down.add(tag)
                 print(f"{tag}: down", file=sys.stderr)
 
     def up(self, tag):
@@ -2729,7 +2749,11 @@ class GroupWatch:
         members = [m for m in info.get("members") or [] if m != "block" and m not in disabled]
         working = [m for m in members if self.up(m)]
         if not working:
-            return None  # nothing works: moving would only flap
+            # Nothing is up. One out only by its no-IPv4 mark whose IPv4 is back (a new session
+            # brought it, and the mark waits out its ten minutes) beats one that may have none;
+            # otherwise moving would only flap.
+            back = [m for m in members if self.ipv4_back(m)]
+            return back[0] if back and now not in back else None
         if not info.get("failback", True) and now in working:
             return None
         return working[0] if working[0] != now else None
@@ -2765,6 +2789,7 @@ class GroupWatch:
         url = _s(inventory.get("url") or URL_TEST_DEFAULT)
         disabled = set(inventory.get("disabled") or [])
         now_clock = self.clock()
+        self.went_down = set()
         # Anyone may leave a hint: only a watched member's is worth a test and a place in the state.
         hinted = set(hinted) & {m for info in groups.values() for m in info.get("members") or [] if m != "block"}
         results = {}
@@ -2774,6 +2799,7 @@ class GroupWatch:
                 results[tag] = self.test(tag, url)
                 self.record(tag, results[tag], hinted=True)
         switches = []
+        stale = []  # (group, member): what the group still sends through a member gone down
         nows = None
         for name in self.inner_first(groups):
             info = groups[name]
@@ -2797,15 +2823,48 @@ class GroupWatch:
                     self.record(tag, results[tag])
             if nows is None:
                 nows = _group_nows()
+            left = ""
             target = self.pick(info, nows.get(name, ""), disabled)
-            if target is None:
-                continue
-            status, _ = self.clash("PUT", f"/proxies/{urllib.parse.quote(name, safe='')}", {"name": target})
-            if 200 <= status < 300:
-                print(f"{name}: {nows.get(name) or '-'} -> {target}", file=sys.stderr)
-                nows[name] = target
-                switches.append((name, target))
+            if target is not None:
+                status, _ = self.clash("PUT", f"/proxies/{urllib.parse.quote(name, safe='')}", {"name": target})
+                if 200 <= status < 300:
+                    left = nows.get(name, "")
+                    print(f"{name}: {left or '-'} -> {target}", file=sys.stderr)
+                    nows[name] = target
+                    switches.append((name, target))
+            # Closed: what the group still sends through a member that is down and not the one
+            # it uses, whether it just left that member or the member went down holding
+            # connections from before (failback leaves them where they were). The member the
+            # group stays on keeps its own: with nowhere else to go, closing them would only make
+            # clients retry through the same member.
+            for tag in members:
+                if tag != nows.get(name) and not self.up(tag) and (tag == left or tag in self.went_down):
+                    stale.append((name, tag))
+        if stale:
+            self.close_connections(stale)
         return switches
+
+    def close_connections(self, stale):
+        """Closes the connections each (group, member) pair carries: the member right before the
+        group in the connection's chain (the Clash API lists it exit first)."""
+        status, body = self.clash("GET", "/connections", timeout=5)
+        connections = body.get("connections") if status == 200 and isinstance(body, dict) else None
+        if not isinstance(connections, list):
+            return
+        closed = {}
+        for c in connections:
+            if not isinstance(c, dict) or not isinstance(c.get("id"), str):
+                continue
+            chains = [_s(x) for x in c.get("chains") or []]
+            for group, tag in stale:
+                at = chains.index(group) if group in chains else -1
+                if at > 0 and chains[at - 1] == tag:
+                    status, _ = self.clash("DELETE", f"/connections/{urllib.parse.quote(c['id'], safe='')}", timeout=5)
+                    if 200 <= status < 300:
+                        closed[(group, tag)] = closed.get((group, tag), 0) + 1
+                    break
+        for (group, tag), count in closed.items():
+            print(f"{group}: closed {count} connection{'s' if count != 1 else ''} still through {tag}", file=sys.stderr)
 
     def state(self, nows):
         return {
