@@ -251,7 +251,10 @@ services.nginx.virtualHosts."vpn.example.com".locations."/sub/" = {
 A token that is not there gets a 404 and a line in the manager's journal, at most one a minute
 per address (X-Real-IP from the web server), with how many came since:
 `subscription: unknown token from 203.0.113.7 (12 more since the last line)`. A fail2ban
-filter on it bans whoever keeps guessing.
+filter on it bans whoever keeps guessing. An IPv6 address counts as its /64
+(`… from 2001:db8:0:1::/64`), as one host's: match it with `<SUBNET>` rather than `<HOST>`,
+so the ban takes the whole /64. Past 4096 addresses in a minute the rest share one line,
+`… from other addresses`, which names no one to ban.
 
 `proxy-ctl inbounds users rotate-sub <name>` gives a user a new URL with their credentials
 left as they are, for a URL that got out; their clients need the new one. It stays with the

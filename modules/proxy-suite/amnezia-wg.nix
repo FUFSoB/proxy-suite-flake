@@ -922,8 +922,9 @@ let
           ${pkgs.coreutils}/bin/rm -f -- "$no_ipv4_mark"
           no_ipv4=0
           ipv4_passes=0
-          # In it, the probes in a row that have had IPv4 again (0 while it is gone): with every
-          # member of a group down, the watcher takes one whose IPv4 is back over one without.
+          # The mark holds ipv4_passes, the probes in a row that have had IPv4 again (0 while it
+          # is gone): with every member of a group down, the watcher takes one whose IPv4 is back
+          # over one without.
           mark_no_ipv4() {
             # Root's directory, and the watcher's: it comes and goes with that unit.
             [[ -d ''${no_ipv4_mark%/*} && ! -L ''${no_ipv4_mark%/*} ]] || return 0

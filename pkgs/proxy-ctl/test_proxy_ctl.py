@@ -576,6 +576,24 @@ class GroupWatchTest(EnvTest):
         self.assertEqual(self.nows["warp"], "warp-2")
         self.assertEqual(self.open_through(), [])
 
+    def test_a_group_not_due_closes_a_shared_members_connections_later(self):
+        # warp-2 is in a slower group too, which uses warp-1 and still holds connections through
+        # warp-2 from before: the warp group's test finds warp-2 down, the slow group closes them
+        # at its own next test.
+        self.inventory["groups"]["slow"] = {"strategy": "failover", "failback": True, "interval": "5m",
+                                            "members": ["warp-1", "warp-2"], "pinned": ""}
+        self.nows["slow"] = "warp-1"
+        self.step(0)
+        self.connect(("slow", "warp-2"))
+        self.working["warp-2"] = False
+        while self.watch.up("warp-2"):
+            self.step()
+        self.assertLess(self.clock[0], 300)
+        self.assertEqual(self.open_through(), ["slow>warp-2"])
+        while self.clock[0] < 300:
+            self.step()
+        self.assertEqual(self.open_through(), [])
+
     def test_a_hint_moves_at_once(self):
         self.step(0)
         self.working["warp-1"] = False

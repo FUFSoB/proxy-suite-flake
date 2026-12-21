@@ -2646,7 +2646,11 @@ class GroupWatch:
         self.due = {}  # group -> clock time of its next test
         self.seen_hints = {}  # tag -> hint file mtime already acted on
         self.without_ipv4 = set()  # tags whose no-ipv4 mark was in force at their last test
-        self.went_down = set()  # tags that went down in this step
+        # Downs counted as they come: a group looks at what went down since it last did, though
+        # another group's test (one due sooner) may have found it.
+        self.downs = 0
+        self.went_down = {}  # tag -> self.downs as it went down
+        self.downs_seen = {}  # group -> self.downs when it last closed what was stale
 
     @staticmethod
     def watched(inventory):
@@ -2736,7 +2740,8 @@ class GroupWatch:
                 print(f"{tag}: test failed ({h['misses']}/{1 if hinted else GROUP_MISSES_DOWN}{', after a hint' if hinted else ''})", file=sys.stderr)
             if h["up"] and (hinted or h["misses"] >= GROUP_MISSES_DOWN):
                 h["up"], h["since"] = False, self.wall()
-                self.went_down.add(tag)
+                self.downs += 1
+                self.went_down[tag] = self.downs
                 print(f"{tag}: down", file=sys.stderr)
 
     def up(self, tag):
@@ -2789,7 +2794,6 @@ class GroupWatch:
         url = _s(inventory.get("url") or URL_TEST_DEFAULT)
         disabled = set(inventory.get("disabled") or [])
         now_clock = self.clock()
-        self.went_down = set()
         # Anyone may leave a hint: only a watched member's is worth a test and a place in the state.
         hinted = set(hinted) & {m for info in groups.values() for m in info.get("members") or [] if m != "block"}
         results = {}
@@ -2837,9 +2841,11 @@ class GroupWatch:
             # connections from before (failback leaves them where they were). The member the
             # group stays on keeps its own: with nowhere else to go, closing them would only make
             # clients retry through the same member.
+            seen = self.downs_seen.get(name, 0)
             for tag in members:
-                if tag != nows.get(name) and not self.up(tag) and (tag == left or tag in self.went_down):
+                if tag != nows.get(name) and not self.up(tag) and (tag == left or self.went_down.get(tag, 0) > seen):
                     stale.append((name, tag))
+            self.downs_seen[name] = self.downs
         if stale:
             self.close_connections(stale)
         return switches

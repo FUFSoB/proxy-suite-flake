@@ -283,7 +283,7 @@ let
               if ctx.proxyInboundsCfg.routing.blockPrivate then
                 { ip_is_private = true; }
               else
-                { ip_cidr = ctx.proxyInboundsLoopback; }
+                { ip_cidr = ctx.proxyInboundsLoopbackSingBox; }
             )
           )
         } '[{inbound: ["probe-in-0"], action: "resolve", server: "local"}, ({inbound: ["probe-in-0"], action: "reject"} + $fence)]

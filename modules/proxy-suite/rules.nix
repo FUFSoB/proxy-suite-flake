@@ -178,7 +178,7 @@ let
             rules = [
               {
                 inbound = [ "mitm-in" ];
-                ip_cidr = derived.proxyInboundsLoopback;
+                ip_cidr = derived.proxyInboundsLoopbackSingBox;
               }
               remote
             ];
@@ -254,11 +254,11 @@ let
     inherit (cfg) geodata;
     inherit (derived)
       ruleSets
-      proxyInboundsLoopback
       declaredAsns
       asnTag
       asnPath
       ;
+    proxyInboundsLoopback = derived.proxyInboundsLoopbackSingBox;
     inherit (proxyCfg.dns) browserDoh;
     hopPorts = lib.optionals cfg.host.privileged derived.hopPorts;
   };

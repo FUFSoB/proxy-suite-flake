@@ -502,12 +502,19 @@ let
   # sing-box looks a name up again even when XRay resolved it: guard there too, the private
   # ranges with blockPrivate, else this host's loopback still.
   proxyInboundsGuardPrivate = proxyInboundsEnabled && proxyInboundsNeedLocalProxy && !pureXrayEnabled;
-  # This host's loopback and unspecified addresses (connecting to either reaches it).
+  # This host's loopback and unspecified addresses (connecting to either reaches it). XRay
+  # takes "::ffff:127.0.0.1" as 127.0.0.1 itself, and refuses an IPv4-mapped prefix.
   proxyInboundsLoopback = [
     "127.0.0.0/8"
     "::1/128"
     "0.0.0.0/32"
     "::/128"
+  ];
+  # sing-box needs the IPv4-mapped spellings too: a name like "::ffff:127.0.0.1" is a 16-byte
+  # address the IPv4 prefixes don't match, yet it is dialed to 127.0.0.1.
+  proxyInboundsLoopbackSingBox = proxyInboundsLoopback ++ [
+    "::ffff:127.0.0.0/104"
+    "::ffff:0.0.0.0/128"
   ];
   # The guard's resolved addresses are dialed in its order, so it follows WARP's preference.
   proxyInboundsGuardStrategy =
@@ -1609,6 +1616,7 @@ in
     proxyInboundsSelfSources
     proxyInboundsGuardPrivate
     proxyInboundsLoopback
+    proxyInboundsLoopbackSingBox
     hopPorts
     proxyInboundsHostPorts
     proxyInboundsHostClosedPorts

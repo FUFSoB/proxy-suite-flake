@@ -171,7 +171,8 @@ let
       proxyInboundsGuardStrategy
       ;
     proxyInboundsBlockPrivate = proxyInboundsCfg.routing.blockPrivate;
-    inherit (ctx) proxyInboundsLoopback proxyInboundsHostClosedPorts xhttpXmuxJq;
+    inherit (ctx) proxyInboundsHostClosedPorts xhttpXmuxJq;
+    proxyInboundsLoopback = ctx.proxyInboundsLoopbackSingBox;
     listenerExposed =
       let
         address = proxyCfg.listener.address;

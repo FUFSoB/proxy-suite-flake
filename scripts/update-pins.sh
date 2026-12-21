@@ -134,7 +134,9 @@ refresh_vendor_hash() {
     # Built with the placeholder: nothing reads this vendorHash. pkgs/xray.nix steps aside
     # for nixpkgs' own once that has caught up; the override is then left to drop by hand,
     # not reported as a failed pin every run.
-    mv "$before" "$file"
+    # Written back in place: the copy is mktemp's, mode 0600.
+    cat "$before" >"$file"
+    rm -f "$before"
     echo "build of ${attr} does not use its vendorHash; kept it as it was" >&2
     echo "note ${repo:-$attr}: builds without its pinned vendorHash (nixpkgs caught up?): its override in ${file} may go"
     return 0
