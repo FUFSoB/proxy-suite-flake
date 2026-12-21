@@ -3,9 +3,12 @@
 
   inputs = {
     nixpkgs.url = "github:NixOS/nixpkgs/nixos-unstable";
+    # The last zapret v1 line: main moved to zapret2 in 2.0.0. The branch has no lock file of
+    # its own, so its Flowseal source is held to the matching branch here.
     zapret = {
-      url = "github:kartavkun/zapret-discord-youtube";
+      url = "github:kartavkun/zapret-discord-youtube/zapret1";
       inputs.nixpkgs.follows = "nixpkgs";
+      inputs.zapret-flowseal.url = "github:Flowseal/zapret-discord-youtube/zapret1";
     };
     nfqws2-keenetic = {
       url = "github:nfqws/nfqws2-keenetic";
