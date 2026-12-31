@@ -172,6 +172,7 @@ let
     ${killSwitchForwardTag}
               chain output {
                   type route hook output priority mangle; policy accept;
+        ${lib.optionalString globalTproxy.externalHostDns "meta l4proto { tcp, udp } th dport 53 return"}
         ${reservedLines}
         ${tproxyLocalSubnetLines}
                   meta mark ${toString globalTproxy.proxyMark} return

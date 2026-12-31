@@ -227,6 +227,20 @@ in
       ];
     };
 
+    preActivationCheck = mkOption {
+      type = types.bool;
+      default = false;
+      description = ''
+        Gate activation on outbound health: `proxy-ctl` runs a real delay test and an
+        end-to-end TLS fetch through the outbound before pinning it (`proxy pin`, and
+        `proxy outbounds rank --select`, which then skips unhealthy candidates) and
+        before `proxy on`, `proxy tun on` and `proxy tproxy on` bring traffic up on a
+        pinned outbound. A failed check aborts the activation; the caller's `--force`
+        overrides, `--check`/`--no-check` flip a single run. Off by default: a broken
+        proxy otherwise also blocks the recovery commands that fix it.
+      '';
+    };
+
     urlTest = {
       url = mkOption {
         type = types.str;

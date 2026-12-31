@@ -51,6 +51,7 @@ let
     install -Dm644 ${./proxy-ctl/proxy_ctl.py} "$out/proxy_ctl.py"
     install -Dm644 ${./proxy-ctl/proxy_model.py} "$out/proxy_model.py"
     install -Dm644 ${./proxy-ctl/proxy_export.py} "$out/proxy_export.py"
+    install -Dm644 ${./proxy-ctl/proxy_probes.py} "$out/proxy_probes.py"
   '';
   # A separate package: the Textual closure stays off hosts that don't enable it.
   # It imports proxy_ctl for reads and runs proxy-ctl for every change.
@@ -185,6 +186,7 @@ let
         "$out/share/fish/vendor_completions.d/proxy-ctl.fish"
       ${findProbeCurl}wrapProgram "$out/bin/proxy-ctl" \
         ${probeCurlFlag}--set PROXY_CTL_MODULES ${pythonModules} \
+        --set YT_DLP ${pkgs.yt-dlp}/bin/yt-dlp \
         --prefix PATH : "${
           lib.makeBinPath (
             # curl-impersonate's curl_chrome* wrappers are `#!/usr/bin/env bash`.

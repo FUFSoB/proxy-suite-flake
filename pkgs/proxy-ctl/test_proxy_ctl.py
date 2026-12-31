@@ -2606,8 +2606,8 @@ class OutboundTestTest(EnvTest):
         self.write("outbound-endpoints.json", {"own-vps": {"server": "127.0.0.1", "port": 9, "network": "udp"}})
         out = ok(ctl.cmd_outbounds, "test", "--ping", "--delay", "--download")
         self.assertRegex(out, r"(?m)^  TAG +PING +DELAY +DOWNLOAD$")
-        self.assertRegex(out, r"(?m)^  own-vps +udp +88 ms +12\.3 Mbit/s$")
-        self.assertRegex(out, r"(?m)^  de +- +failed +12\.3 Mbit/s$")
+        self.assertRegex(out, r"(?m)^  own-vps +udp +88 ms +12\.3 Mbit/s +1/3$")
+        self.assertRegex(out, r"(?m)^  de +- +failed +12\.3 Mbit/s +2/3$")
         self.assertTrue(any(c[1].startswith("/proxies/own-vps/delay?") and "t.test" in c[1] for c in self.calls))
         # Downloads switch the test selector, one outbound at a time, in order.
         puts = [c for c in self.calls if c[0] == "PUT"]

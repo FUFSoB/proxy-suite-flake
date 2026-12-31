@@ -30,7 +30,7 @@ import time
 import urllib.error
 import urllib.parse
 import urllib.request
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import ThreadPoolExecutor, as_completed
 
 ALL_SERVICES = [
     "proxy-suite-socks",
@@ -106,12 +106,16 @@ Changes and secrets need root or the userControl group.
                                          test ping, delay, download speed (default: ping, delay);
                                          --tls: handshake each entrypoint with its SNI, CA-verified
                                          (sees a DPI-blocked server a TCP ping still reaches)
+  proxy outbounds check [tag]             test HTTPS through this exit (defaults to the pin)
   proxy outbounds rank [tag...] [--select]
                                          rank by latency (delay, then ping); --select pins the fastest
+                                         healthy outbound (proxy.preActivationCheck)
   proxy outbounds link <tag> [--qr|--json|--config]
                                          its link, QR code, JSON, or client config
   proxy pin [tag] [--in <group>]         always use this outbound (no tag: pick from a menu);
-                                         --in: hold a group on one of its members
+                                         --in: hold a group on one of its members;
+                                         --check|--no-check: the pre-activation health gate;
+                                         --force: pin even when the check fails
   proxy unpin [--in <group>]             go back to automatic selection
   proxy groups [list]                    outbound groups, their members, and what each uses
   proxy groups add <tag> [member...] [--sub <sub>]... [--match <pattern>]...
@@ -822,6 +826,14 @@ TOGGLE = {
     "restart": "stop it and start it again",
 }
 
+# The pre-activation health gate's flags: shared by every gated command.
+GATE_FLAGS = ("--check", "--no-check", "--force")
+GATE_FLAG_HELP = {
+    "--check": "gate this activation on the outbound's health",
+    "--no-check": "skip the pre-activation health check",
+    "--force": "activate even when the health check fails",
+}
+
 
 def _outbound_choices():
     sources = _outbound_inventory().get("sources") or {}
@@ -946,11 +958,11 @@ COMPLETE = {
     "proxy outbounds rank": {
         "args": _outbound_choices,
         "repeat": True,
-        "flags": {"--select": "pin the fastest outbound"},
+        "flags": {"--select": "pin the fastest healthy outbound", **GATE_FLAG_HELP},
     },
     "proxy pin": {
         "args": lambda: {t: d for t, d in {**_outbound_choices(), **_group_choices()}.items() if t not in _outbound_disabled()},
-        "flags": {"--in": "hold a group on one of its members"},
+        "flags": {"--in": "hold a group on one of its members", **GATE_FLAG_HELP},
     },
     "proxy unpin": {"flags": {"--in": "let a group pick again"}},
     "proxy groups": {
@@ -1677,8 +1689,17 @@ def cmd_restart(*names):
 
 
 def cmd_proxy(verb="status", *args):
+    gate, args = _gate_flags(args)
     verb = _flip("proxy-suite-socks", verb)
     if verb in ("status", "on", "restart"):
+        # The gate checks the pin, if any: an automatic selection has no one exit to prove.
+        if verb != "status" and svc_active("proxy-suite-socks"):
+            try:
+                pinned = _s(_outbound_inventory().get("pinned") or "")
+            except (OSError, ValueError, SystemExit):
+                pinned = ""
+            if pinned:
+                _gate_activation([pinned], gate)
         _toggle("proxy-suite-socks", "proxy", verb)
     elif verb == "off":
         if not svc_exists("proxy-suite-socks"):
@@ -1689,11 +1710,11 @@ def cmd_proxy(verb="status", *args):
         _lift_kill_switch()
         must("stop", "proxy-suite-socks")
     elif verb == "outbounds":
-        cmd_outbounds(*args)
+        cmd_outbounds(*args, *gate)
     elif verb == "config":
         _config_export(*args)
     elif verb == "pin":
-        cmd_pin(*args)
+        cmd_pin(*args, *gate)
     elif verb == "unpin":
         cmd_unpin(*args)
     elif verb == "groups":
@@ -1710,6 +1731,18 @@ def cmd_proxy(verb="status", *args):
         cmd_rules(*args)
     elif verb in ("tun", "tproxy"):
         action = _flip(f"proxy-suite-{verb}", *args[:1])
+        # A broken exit under a tunnel takes DNS down with it: gate a bring-up on the pin.
+        coming_up = action == "on" or (action == "toggle" and not svc_active(f"proxy-suite-{verb}"))
+        managed_check = verb == "tproxy" and read_json_or("/etc/proxy-suite/health.json", {}).get("enable")
+        if coming_up and not managed_check:
+            try:
+                pinned = _s(_outbound_inventory().get("pinned") or "")
+            except (OSError, ValueError, SystemExit):
+                pinned = ""
+            if pinned:
+                _gate_activation([pinned], gate)
+        if action != "status":
+            _progress(f"Switching {verb} {action}")
         _toggle(f"proxy-suite-{verb}", f"proxy {verb}", action)
         # A mode stopped on purpose lifts the kill switch; one that fails leaves it up.
         if action == "off":
@@ -1761,6 +1794,14 @@ def cmd_outbounds(verb="list", *args):
         cmd_outbound_disable(*args)
     elif verb == "enable":
         cmd_outbound_enable(*args)
+    elif verb == "check":
+        if len(args) > 1:
+            usage("proxy outbounds check [tag]")
+        tag = args[0] if args else _outbound_inventory().get("pinned")
+        if tag:
+            _gate_activation([tag], {"--check"})
+        else:
+            print("Automatic selection; the transparent path is checked during TProxy startup.")
     elif verb == "test":
         cmd_outbounds_test(*args)
     elif verb == "rank":
@@ -2133,10 +2174,30 @@ TEST_DOWNLOAD_SECONDS = 10
 # Handshakes with a middlebox in the path take about this long to fail; keep the
 # probes snappy enough for a TUI tab load.
 TLS_PROBE_TIMEOUT = 4
+# The doctor's nodes sweep is bounded twice over: enough workers that the cap
+# fits in tens of seconds (each probe may wait out TLS_PROBE_TIMEOUT), and a
+# tag cap, so a whole-country subscription does not turn the report into a
+# census. Probed in inventory order; the detail says how many were left out.
+DOCTOR_NODES_CAP = 128
+PROBE_WORKERS = 64
 
 
 def _runtime_file(name):
     return os.path.join(os.path.dirname(env("OUTBOUND_INVENTORY_FILE", f"{runtime_dir()}/proxy-suite-socks/outbounds.json")), name)
+
+
+# getaddrinfo has no timeout of its own: a dead stub resolver stretches every
+# probe by its retry budget. Lookups share one pool; a lookup that misses its
+# deadline keeps its thread until the resolver gives up, bounded by the pool.
+_DNS_POOL = ThreadPoolExecutor(max_workers=64, thread_name_prefix="proxy-ctl-dns")
+
+
+def _resolved_addr(server, port, timeout=3):
+    """The first getaddrinfo address tuple, or None when no answer arrives in time."""
+    try:
+        return _DNS_POOL.submit(socket.getaddrinfo, server, port, type=socket.SOCK_STREAM).result(timeout)[0]
+    except (TimeoutError, OSError, UnicodeError, IndexError):
+        return None
 
 
 def _share_tls_target(tag, shares=None):
@@ -2178,10 +2239,10 @@ def _probe_tls(server, port, sni, timeout=TLS_PROBE_TIMEOUT):
     """
     import ssl
 
-    try:
-        family, kind, proto, _, addr = socket.getaddrinfo(server, port, type=socket.SOCK_STREAM)[0]
-    except (OSError, UnicodeError):
+    resolved = _resolved_addr(server, port)
+    if resolved is None:
         return "no DNS"
+    family, kind, proto, _, addr = resolved
     context = ssl.create_default_context()
     start = time.monotonic()
     try:
@@ -2212,9 +2273,12 @@ def _test_ping(endpoint, timeout=3):
     if endpoint.get("network") == "udp":
         return "udp"
     try:
-        family, kind, proto, _, addr = socket.getaddrinfo(endpoint["server"], endpoint["port"], type=socket.SOCK_STREAM)[0]
-    except (OSError, UnicodeError, KeyError, TypeError):
+        resolved = _resolved_addr(endpoint["server"], endpoint["port"])
+    except (KeyError, TypeError):
         return "no DNS"
+    if resolved is None:
+        return "no DNS"
+    family, kind, proto, _, addr = resolved
     with socket.socket(family, kind, proto) as s:
         s.settimeout(timeout)
         start = time.monotonic()
@@ -2281,6 +2345,93 @@ def _test_download(backend_tag, test):
         return "failed" if status else "no API"
     mbps = _timed_download(test["port"])
     return "failed" if mbps is None else f"{mbps:.1f} Mbit/s"
+
+
+# --- pre-activation health -------------------------------------------------------
+#
+# An optional gate in front of activation: an outbound must actually work before
+# it is pinned or a tunnel rides it, or a dead or DPI-intercepted exit takes the
+# desktop's connectivity down with it (under TProxy, DNS included). The module
+# turns the gate on (`proxy.preActivationCheck`); --check/--no-check flip one
+# run, --force activates a failed outbound anyway.
+
+PRE_ACTIVATION_FILE = "pre-activation.json"
+
+
+def _pre_activation_default():
+    """The module's toggle: on when the start script wrote the file with enable true."""
+    policy = read_json_or("/etc/proxy-suite/health.json", {}) or read_json_or(_runtime_file(PRE_ACTIVATION_FILE), {})
+    return bool(policy.get("enable"))
+
+
+def _candidate_https(port, login):
+    for host in (DOCTOR_PROBE_HOST[0], "example.com"):
+        result = _proxy_head(port, login, host)
+        if result.endswith(" ms"):
+            return result
+    return result
+
+
+def _proxy_head(port, login, host):
+    conn = http.client.HTTPSConnection("127.0.0.1", port, timeout=5)
+    auth = {"Proxy-Authorization": "Basic " + base64.b64encode(":".join(login).encode()).decode()} if login else {}
+    start = time.monotonic()
+    try:
+        conn.set_tunnel(host, headers=auth)
+        path = "/generate_204" if host == DOCTOR_PROBE_HOST[0] else "/"
+        conn.request("HEAD", path, headers={"User-Agent": "proxy-ctl"})
+        status = conn.getresponse().status
+        if not 200 <= status < 400:
+            return f"HTTP {status}"
+    except (OSError, http.client.HTTPException):
+        return "failed"
+    finally:
+        conn.close()
+    return f"{(time.monotonic() - start) * 1000:.0f} ms"
+
+
+def _outbound_health(tag, shares=None, test=None):
+    """Test HTTPS on the requested outbound without changing an active selector."""
+    xray = read_json_or(_runtime_file("xray-health.json"), {})
+    if tag in xray.get("users", {}):
+        result = _candidate_https(xray["port"], (xray["users"][tag], xray["password"]))
+        return result.endswith(" ms"), f"HTTPS through candidate: {result}"
+    if test is None:
+        test = read_json_or(_runtime_file("outbound-test.json"), {})
+    backend_tag = (test.get("outbounds") or {}).get(tag)
+    if backend_tag:
+        for url in ("https://www.gstatic.com/generate_204", "https://example.com/"):
+            delay = _test_delay(backend_tag, url)
+            if delay.endswith(" ms"):
+                return True, f"HTTPS through candidate: {delay}"
+        return False, f"HTTPS through candidate: {delay}"
+    return False, "no end-to-end probe available; use --force for an explicit override"
+
+
+def _gate_flags(args):
+    """(gate flags seen, the args without them) - the flags travel at the end of a
+    gated command, so the command's own parsing never meets them."""
+    flags = {a for a in args if a in GATE_FLAGS}
+    return flags, [a for a in args if a not in flags]
+
+
+def _progress(message):
+    print(f"Progress: {message}", file=sys.stderr, flush=True)
+
+
+def _gate_activation(tags, flags):
+    """Die before activating tags that fail their health check. --force skips the
+    gate; --check/--no-check override the module's toggle for this run."""
+    if "--force" in flags or "--no-check" in flags:
+        return
+    if not ("--check" in flags or _pre_activation_default()):
+        return
+    for tag in tags:
+        _progress(f"Checking {tag}")
+        ok, detail = _outbound_health(tag)
+        if not ok:
+            die(f"'{tag}' fails its health check ({detail}) - not activated; --force to override")
+        print(f"health: {tag} - {detail}")
 
 
 # --- doctor ---------------------------------------------------------------------
@@ -2416,15 +2567,16 @@ def _healthy_outbound(probe=None):
     disabled = set(_outbound_disabled())
     shares = read_json_or(_runtime_file("outbound-share.json"), {}).get("outbounds") or {}
     tags = [t for t in _outbound_tags() if t not in disabled]
-    with ThreadPoolExecutor(max_workers=16) as pool:
+    with ThreadPoolExecutor(max_workers=PROBE_WORKERS) as pool:
         results = {t: pool.submit(probe, *target) for t in tags if (target := _share_tls_target(t, shares))}
         for t in tags:
             if t in results and results[t].result().endswith(" ms"):
-                return t
+                if not _pre_activation_default() or _outbound_health(t)[0]:
+                    return t
     return None
 
 
-def doctor_report(quick=False, fix=False):
+def doctor_report(quick=False, fix=False, progress=None):
     """The battery: one dict per check, then a verdict. Check statuses: ok, warn, bad, skip.
 
     All checks run concurrently; the slowest timeout bounds the whole report, so a
@@ -2451,9 +2603,26 @@ def doctor_report(quick=False, fix=False):
     # checks themselves run concurrently.
     tproxy_state = svc_state("proxy-suite-tproxy") if svc_exists("proxy-suite-tproxy") else "off"
     tproxy_on = tproxy_state == "active"
-    run("tproxy", lambda: ("ok", "on - port 53 and DoT ride the proxy; its health is DNS's" if tproxy_on else "off"))
-    if pin_target:
+    dns_policy = read_json_or(_runtime_file(PRE_ACTIVATION_FILE), {})
+    host_policy = read_json_or("/etc/proxy-suite/health.json", {}) if dns_policy.get("dnsOwner") == "external" else {}
+    external_dns = dns_policy.get("dnsOwner") == "external"
+    dae_on = host_policy.get("dnsOwner") == "dae" and svc_active("dae")
+    if host_policy.get("dnsOwner") == "dae":
+        run("dns-owner", lambda: ("ok", "external resolver; DAE active") if dae_on else ("warn", "external resolver configured; DAE inactive"))
+    run("tproxy", lambda: ("ok", "on" if tproxy_on else "off"))
+    activation = read_json_or("/run/proxy-suite-activation/last.json", {})
+    if activation:
+        def last_switch():
+            age = time.strftime("%Y-%m-%d %H:%M:%S", time.localtime(activation["time"]))
+            elapsed = f" ({activation['elapsed']} s)" if "elapsed" in activation else ""
+            return "ok" if activation["stage"] == "verified" else "warn", f"{age} {activation.get('pin', '(unknown)')} {activation['stage']}{elapsed}: {activation['detail']}"
+
+        run("last-switch", last_switch)
+    if pin_target or (pinned and _pre_activation_default()):
         def pin_check():
+            if _pre_activation_default():
+                ok, detail = _outbound_health(pinned)
+                return "ok" if ok else "bad", f"{pinned}: {detail}"
             result = _probe_tls(*pin_target)
             if result.endswith(" ms"):
                 return ("ok", f"{pinned}: {result}")
@@ -2480,26 +2649,45 @@ def doctor_report(quick=False, fix=False):
             worst = "bad"
         elif any(o != "clean" for o in outcomes.values()):
             worst = "warn"
-        where = "the hijacked path" if tproxy_on else "direct"
+        where = "DAE active" if dae_on else ("the hijacked path" if tproxy_on else "direct")
         detail = ", ".join(f"{s}: {o}" for s, o in outcomes.items())
-        if worst == "ok" and tproxy_on:
+        if worst == "ok" and tproxy_on and not dae_on:
             detail += " (answered by the backend's resolver)"
         return (worst, f"{where} - {detail}")
 
     run("dns-plain", plain_check)
-    run("dot", lambda: (("ok", f"{DOCTOR_DOT[0]}: reachable") if (r := _probe_tls(*DOCTOR_DOT)).endswith(" ms") else ("bad", f"{DOCTOR_DOT[0]}: {r}")))
+    if external_dns:
+        def lookup_check():
+            servers = _resolv_nameservers()
+            if not servers:
+                return ("bad", "no nameserver in /etc/resolv.conf")
+            host = DOCTOR_PROBE_HOST[0]
+            answer = _dns_a_rcode(servers[0], 53, host)
+            if answer and answer[0] == 0 and answer[1] > 0:
+                return ("ok", f"{host} via {servers[0]}")
+            return ("bad", f"{host} via {servers[0]}: no successful DNS answer")
+
+        run("dns-lookup", lookup_check)
+    else:
+        run("dot", lambda: (("ok", f"{DOCTOR_DOT[0]}: reachable") if (r := _probe_tls(*DOCTOR_DOT)).endswith(" ms") else ("bad", f"{DOCTOR_DOT[0]}: {r}")))
     if not quick:
         def nodes_check():
             disabled = set(_outbound_disabled())
             tags = [t for t in _outbound_tags() if t not in disabled and _share_tls_target(t, shares)]
-            with ThreadPoolExecutor(max_workers=16) as pool:
+            unprobed = max(0, len(tags) - DOCTOR_NODES_CAP)
+            tags = tags[:DOCTOR_NODES_CAP]
+            with ThreadPoolExecutor(max_workers=PROBE_WORKERS) as pool:
                 results = {t: pool.submit(_probe_tls, *_share_tls_target(t, shares)) for t in tags}
                 bad = [(t, f.result()) for t, f in results.items() if not f.result().endswith(" ms")]
             if not bad:
-                return ("ok", f"all {len(tags)} TLS entrypoints healthy")
-            shown = ", ".join(f"{t} ({r})" for t, r in bad[:5])
-            more = f", +{len(bad) - 5} more" if len(bad) > 5 else ""
-            return ("warn", f"{len(bad)} of {len(tags)} bad: {shown}{more}")
+                detail = f"all {len(tags)} TLS entrypoints healthy"
+            else:
+                shown = ", ".join(f"{t} ({r})" for t, r in bad[:5])
+                more = f", +{len(bad) - 5} more" if len(bad) > 5 else ""
+                detail = f"{len(bad)} of {len(tags)} bad: {shown}{more}"
+            if unprobed:
+                detail += f", +{unprobed} unprobed"
+            return ("warn" if bad else "ok", detail)
 
         run("nodes", nodes_check)
 
@@ -2516,8 +2704,17 @@ def doctor_report(quick=False, fix=False):
     run("fetch", fetch_check)
 
     with ThreadPoolExecutor(max_workers=len(checks) or 1) as pool:
-        futures = [(name, pool.submit(thunk)) for name, thunk in checks]
-        done = [{"name": name, "status": result[0], "detail": result[1]} for name, result in ((n, f.result()) for n, f in futures)]
+        if progress:
+            progress(f"Running {len(checks)} doctor checks")
+        pending = {pool.submit(thunk): name for name, thunk in checks}
+        results = {}
+        for count, future in enumerate(as_completed(pending), 1):
+            name = pending[future]
+            status, detail = future.result()
+            results[name] = {"name": name, "status": status, "detail": detail}
+            if progress:
+                progress(f"{count}/{len(checks)} {name} - {status}")
+        done = [results[name] for name, _ in checks]
 
     if fix:
         pin_row = next((c for c in done if c["name"] == "pin"), None)
@@ -2570,7 +2767,7 @@ def cmd_doctor(*args):
     if flags - {"--json", "--quick", "--fix", "--quiet"} or any(not a.startswith("-") for a in args):
         usage("doctor [--json] [--quick] [--fix] [--quiet]")
     quiet = "--quiet" in flags
-    report = doctor_report(quick="--quick" in flags, fix="--fix" in flags)
+    report = doctor_report(quick="--quick" in flags, fix="--fix" in flags, progress=None if quiet or "--json" in flags else _progress)
     _doctor_write_state(report)
     if "--json" in flags:
         print(json.dumps(report, ensure_ascii=False, indent=2))
@@ -2584,6 +2781,8 @@ def cmd_doctor(*args):
     print(f"verdict: {report['verdict']}")
     for fix_line in report["fixes"]:
         print(f"fixed:   {fix_line}")
+    if "--fix" in flags and not report["fixes"]:
+        print("nothing to fix - the report's fixable failure (a bad pin) did not occur")
 
 
 def cmd_outbounds_test(*args):
@@ -2641,16 +2840,36 @@ def cmd_outbounds_test(*args):
         return _test_download(backend[tag], test)
 
     # Ping and delay all at once, and done before any download competes with them.
+    # Rows stream as their tag's pool tests finish - a whole subscription is
+    # minutes of pool work, and a blank screen until then (the TUI dialog shows
+    # exactly the lines printed) helps nobody. The n/N marker rides each row:
+    # a rewritten counter line is not an option where \r only ever adds lines.
+    width = max([12] + [len(t) + 2 for t in tags])
+    print(f"  {'TAG':<{width}}" + "".join(f"{k.upper():<12}" for k in tests).rstrip(), flush=True)
+    early = {}
+    done_count = 0
+
+    def print_row(tag, cells):
+        nonlocal done_count
+        done_count += 1
+        row = f"  {tag:<{width}}" + "".join(f"{c:<12}" for c in cells).rstrip()
+        print(f"{row}  {done_count}/{len(tags)}", flush=True)
+
+    # Downloads one at a time after the pool (they share the test listener), so
+    # with a download asked for, a row waits for its download too: one row per tag.
     with ThreadPoolExecutor(max_workers=16) as pool:
         futures = {(k, t): pool.submit(cell, k, t) for t in tags for k in tests if k != "download"}
-        early = {key: f.result() for key, f in futures.items()}
-
-    width = max([12] + [len(t) + 2 for t in tags])
-    print(f"  {'TAG':<{width}}" + "".join(f"{k.upper():<12}" for k in tests).rstrip())
-    for tag in tags:
-        # Downloads one at a time: they share the test listener.
-        cells = [early[(k, tag)] if k != "download" else cell(k, tag) for k in tests]
-        print((f"  {tag:<{width}}" + "".join(f"{c:<12}" for c in cells)).rstrip(), flush=True)
+        keys = {f: key for key, f in futures.items()}
+        waiting = {t: {k for k in tests if k != "download"} for t in tags}
+        for future in as_completed(set(futures.values())):
+            k, t = keys[future]
+            early[(k, t)] = future.result()
+            waiting[t].discard(k)
+            if not waiting[t] and "download" not in tests:
+                print_row(t, [early[(k, t)] for k in tests])
+    if "download" in tests:
+        for t in tags:
+            print_row(t, [early[(k, t)] if k != "download" else cell(k, t) for k in tests])
     for note in notes:
         print(note, file=sys.stderr)
 
@@ -2664,6 +2883,7 @@ def _latency_ms(text):
 def cmd_outbounds_rank(*args):
     """Rank outbounds by latency (delay, ping as fallback); --select pins the fastest."""
     select = "--select" in args
+    gate, args = _gate_flags(args)
     unknown = [a for a in args if a.startswith("-") and a != "--select"]
     if unknown:
         die(f"Unknown option: {unknown[0]}")
@@ -2688,7 +2908,11 @@ def cmd_outbounds_rank(*args):
         pass
     backend = test.get("outbounds") or {}
 
+    xray = read_json_or(_runtime_file("xray-health.json"), {})
+
     def latency(tag):
+        if tag in xray.get("users", {}):
+            return _latency_ms(_candidate_https(xray["port"], (xray["users"][tag], xray["password"])))
         if backend.get(tag):
             ms = _latency_ms(_test_delay(backend[tag], test.get("url") or URL_TEST_DEFAULT))
             if ms is not None:
@@ -2696,8 +2920,15 @@ def cmd_outbounds_rank(*args):
         return _latency_ms(_test_ping(endpoints.get(tag)))
 
     with ThreadPoolExecutor(max_workers=16) as pool:
-        rows = [(tag, pool.submit(latency, tag)) for tag in tags]
-        rows = [(tag, future.result()) for tag, future in rows]
+        _progress(f"Ranking {len(tags)} outbounds")
+        pending = {pool.submit(latency, tag): index for index, tag in enumerate(tags)}
+        rows = [None] * len(tags)
+        for count, future in enumerate(as_completed(pending), 1):
+            index = pending[future]
+            tag, ms = tags[index], future.result()
+            rows[index] = (tag, ms)
+            result = "no measurement" if ms is None else f"{ms:.0f} ms"
+            _progress(f"{count}/{len(tags)} {tag} - {result}")
     rows.sort(key=lambda row: (row[1] is None, row[1] if row[1] is not None else float("inf")))
 
     width = max([12] + [len(tag) + 2 for tag in tags])
@@ -2711,8 +2942,25 @@ def cmd_outbounds_rank(*args):
     if best is None:
         print("No outbound measured; nothing pinned.", file=sys.stderr)
         return
+    # Latency is not health: the gate, when on, walks the ranking down to the
+    # first outbound that actually works. --force keeps fastest-overall.
+    candidates = [tag for tag, ms in rows if ms is not None]
+    if not gate.intersection({"--force", "--no-check"}) and ("--check" in gate or _pre_activation_default()):
+        winner = None
+        for index, tag in enumerate(candidates, 1):
+            _progress(f"Checking ranked candidate {index}/{len(candidates)}: {tag}")
+            ok, detail = _outbound_health(tag)
+            _progress(f"{tag}: {detail}")
+            if ok:
+                winner = tag
+                break
+        if winner is None:
+            die("Every ranked outbound fails its health check - nothing pinned; --force to pin the fastest anyway")
+        if winner != candidates[0]:
+            print(f"\nFastest was {candidates[0]}; it fails its health check. Pinning: {winner}")
     print(f"\nFastest: {winner}")
-    cmd_pin(winner)
+    # The gate already ran above (or was forced off); cmd_pin must not repeat it.
+    cmd_pin(winner, "--no-check")
 
 
 def _outbound_tree(inventory):
@@ -2979,16 +3227,18 @@ def _pin_instance(instance):
 
 
 def _start_pin_unit(instance):
+    _progress(f"Applying pin {instance or '(automatic)'}")
     unit = PIN_UNIT + unit_escape(_pin_instance(instance))
     if systemctl("start", f"{unit}.service")[0]:
         die(f"Failed - see: proxy-ctl logs {unit}")
 
 
 def cmd_pin(*args):
+    gate, args = _gate_flags(args)
     tag, group = _pin_args(args, "pin")
     if not tag:
         if not (os.isatty(0) and os.isatty(1)):
-            usage("proxy pin <tag> [--in <group>]")
+            usage(f"proxy pin <tag> [--in <group>] [{'|'.join(GATE_FLAGS)}]")
         _require_outbound_inventory()
         disabled = _outbound_disabled()
         if group:
@@ -3004,6 +3254,7 @@ def cmd_pin(*args):
     # The inventory too: the marker sits in a dir only root and the group can look into.
     if os.path.exists(_outbound_disabled_marker(tag)) or tag in _outbound_disabled():
         die(f"Outbound '{tag}' is disabled; enable it first: proxy-ctl proxy outbounds enable {tag}")
+    _gate_activation([tag], gate)
     if group:
         if tag not in (_outbound_groups()[group].get("members") or []):
             die(f"'{tag}' is not in group '{group}'. See: proxy-ctl proxy groups")

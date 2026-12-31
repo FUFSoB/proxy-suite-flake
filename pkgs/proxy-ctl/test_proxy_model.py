@@ -715,6 +715,19 @@ class ModelTest(unittest.TestCase):
         # JSON has spaces in it: all of it on stdin.
         self.assertEqual(form(add, source='{"type": "socks"}'), (["proxy", "outbounds", "add", "-"], '{"type": "socks"}'))
 
+    def test_scalar_form_current_prefills_and_compares_all_fields(self):
+        action = model.Action("e", "edit", lambda r, v, _: [v["url"], *v["candidates"]], fields=[
+            model.Field("url", "URL", current=lambda r: r["url"]),
+            model.Field("candidates", "Candidates", optional=True, items=True, current=lambda r: r["candidates"]),
+        ])
+        row = {"url": "https://example.com/a?title=two words", "candidates": ["de", "nl"]}
+        self.assertEqual(model.form_current(action, row), row)
+        self.assertEqual(model.form_start(action, row, {"url": "stale", "candidates": ["old"]}), row)
+        self.assertEqual(model.form_problem(action, row, row), "Nothing changed yet")
+        self.assertEqual(form_argv(action, row, url=row["url"], candidates=[]), [row["url"]])
+        self.assertEqual(form_argv(action, row, url="https://example.com/new", candidates=["de", "nl"]),
+                         ["https://example.com/new", "de", "nl"])
+
     def test_every_form_opens(self):
         """Every action that asks: fields named once, its choices readable or empty when state is not,
         and an empty form says what it needs rather than running."""

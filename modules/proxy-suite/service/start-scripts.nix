@@ -374,6 +374,11 @@ let
           # Tags and a loopback port only.
           chmod 644 "$RUNTIME_DIR/outbound-test.json"
         ''}
+
+        # proxy-ctl's pre-activation health gate reads this: its default on/off.
+        printf '%s' ${lib.escapeShellArg (builtins.toJSON { enable = proxyCfg.preActivationCheck; dnsOwner = if globalTproxy.externalHostDns then "external" else "backend"; })} \
+          > "$RUNTIME_DIR/pre-activation.json"
+        chmod 644 "$RUNTIME_DIR/pre-activation.json"
       ''}
 
       ${lib.optionalString enableZapretCutoff ''
@@ -522,6 +527,24 @@ let
         (umask 077 && ${jq} --argjson uids "$SERVICE_UIDS" '(.inbounds[] | select(.type == "tun") | .exclude_uid) = $uids' \
           "$RUNTIME_DIR/config.json" > "$RUNTIME_DIR/config.json.next")
         mv "$RUNTIME_DIR/config.json.next" "$RUNTIME_DIR/config.json"
+      ''}
+      ${lib.optionalString (pureXrayEnabled && enableOutboundTest && proxyCfg.preActivationCheck) ''
+        # One authenticated HTTP listener. Xray exposes the login as routing.user,
+        # so concurrent checks select their own exit without changing the live pin.
+        (umask 077 && ${pkgs.python3}/bin/python3 ${./xray-health.py} "$RUNTIME_DIR" ${toString outboundTestPort})
+        ${lib.optionalString probeLoginMainGroup ''
+          ${constants.ifPrivileged ''${chgrp} ${userControlGroup} "$RUNTIME_DIR/xray-health.json"''}
+          chmod 640 "$RUNTIME_DIR/xray-health.json"
+        ''}
+        ${constants.grantFileAcl pkgs ''"$RUNTIME_DIR/xray-health.json"'' probeLoginExtraGroups "r"}
+      ''}
+      ${lib.optionalString (pureXrayEnabled && enableOutboundTest && proxyCfg.scopedProbes.enable) ''
+        (umask 077 && ${pkgs.python3}/bin/python3 ${./xray-probes.py} "$RUNTIME_DIR" ${toString proxyCfg.scopedProbes.port})
+        ${lib.optionalString probeLoginMainGroup ''
+          ${constants.ifPrivileged ''${chgrp} ${userControlGroup} "$RUNTIME_DIR/xray-probes.json"''}
+          chmod ${if constants.privileged then "640" else "600"} "$RUNTIME_DIR/xray-probes.json"
+        ''}
+        ${constants.grantFileAcl pkgs ''"$RUNTIME_DIR/xray-probes.json"'' probeLoginExtraGroups "r"}
       ''}
       ${lib.optionalString (!pureXrayEnabled) ''
         # The probe and test listeners reach any exit past the routing rules and the kill

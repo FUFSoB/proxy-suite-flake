@@ -8,6 +8,8 @@ in
   options.services.proxy-suite.proxy.tproxy = {
     enable = mkEnableOption "global TProxy mode";
 
+    externalHostDns = mkEnableOption "leave locally generated port 53 traffic to the host DNS router";
+
     port = mkOption {
       type = types.port;
       default = 1085;

@@ -8,6 +8,7 @@ let
   forHost = adapter: {
     imports = [
       core
+      ./options/scoped-probes.nix
       adapter
     ];
   };

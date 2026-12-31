@@ -281,7 +281,7 @@ class TuiTest(unittest.TestCase):
             self.units = {"proxy-suite-socks": "active", **self.units}
             app.action_reload()
             await self.settle(app, pilot)
-            self.assertEqual(app.shown, ["services", "routing", "outbounds", "subs", "zapret"])
+            self.assertEqual(app.shown, ["services", "doctor", "routing", "outbounds", "subs", "zapret"])
 
             # Stopping socks asks first: it takes tun and tproxy down too.
             await pilot.press("up", "space")
@@ -315,7 +315,7 @@ class TuiTest(unittest.TestCase):
             app.table().move_cursor(row=list(app.rows["services"]).index("proxy-suite-tun"))
 
             # Right arrow moves to AmneziaWG, there with a profile, and its table has focus.
-            await pilot.press("right")
+            await pilot.press("right", "right")
             await self.settle(app, pilot)
             self.assertEqual((app.active_tab(), app.focused.id), ("awg", "awg-table"))
             await pilot.press("space")
@@ -442,7 +442,7 @@ class TuiTest(unittest.TestCase):
             self.assertEqual(self.ran.pop(), ["proxy", "groups", "add", "auto", "a", "--strategy", "urltest"])
 
             # An empty tab says how to fill it.
-            await pilot.press("5")
+            await pilot.press(str(app.shown.index("subs") + 1))
             await self.settle(app, pilot)
             self.assertIn("Nothing here yet.   n: add a subscription", str(app.main.query_one("#subs-summary").content))
 
@@ -459,7 +459,7 @@ class TuiTest(unittest.TestCase):
             # Brackets in a summary are text, not markup.
             self.env["ZAPRET_CUTOFF_ENABLED"] = "1"
             self.capture = "Probed:  [b] from [/x]\nCutoff:  none on this line\n"
-            await pilot.press("6")
+            await pilot.press(str(app.shown.index("zapret") + 1))
             await self.settle(app, pilot)
             self.assertIn("[/x]", str(app.main.query_one("#zapret-summary").content))
             await self.settle(app, pilot)
@@ -512,7 +512,7 @@ class TuiTest(unittest.TestCase):
             self.env["INBOUNDS_ENABLED"] = "1"
             app.action_reload()
             await self.settle(app, pilot)
-            await pilot.press("7")
+            await pilot.press(str(app.shown.index("inbounds") + 1))
             await self.settle(app, pilot)
             await pilot.press("c")
             self.assertEqual(self.ran.pop(), ["inbounds", "link", "vless", "alice"])

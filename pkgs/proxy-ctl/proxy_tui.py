@@ -1133,6 +1133,8 @@ class ProxyTui(App):
                 out.append(line.rstrip("\n"))
                 if dialog:
                     self.call_from_thread(dialog.write, out[-1])
+                elif out[-1].startswith("Progress: "):
+                    self.call_from_thread(self.feedback, model.redact(out[-1]))
             status = p.wait()
         except OSError as e:
             out.append(f"cannot run proxy-ctl: {e}")

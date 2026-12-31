@@ -70,7 +70,7 @@ class Field:
     choices: Callable = None  # selected row or None -> {value: description}: offered while typing; anything else still goes
     fixed: bool = False  # the choices are the only values: picked from a list
     items: bool = False  # a list, each value a box of its own; its value is a list of strings
-    current: Callable = None  # items: selected row -> what it holds now. The form edits that, and runs only a change
+    current: Callable = None  # selected row -> current value; prefilled and runs only a change
     number: bool = False
     advanced: bool = False  # folded away under "More options"
     secret: bool = False  # typed masked, never remembered; a declared tab may only put it on stdin
@@ -160,8 +160,9 @@ def form_values(action, values):
 
 
 def form_current(action, row=None):
-    """{field: what the row holds now} for the fields that edit it, read once when a form opens."""
-    return {f.name: items(_safe(f.current, row, fallback=None)) for f in action.fields if f.current}
+    """{field: what the row holds now}, normalized like submitted values."""
+    current = {f.name: _safe(f.current, row, fallback=None) for f in action.fields if f.current}
+    return {k: v for k, v in form_values(action, current).items() if k in current}
 
 
 def form_start(action, row=None, remembered=None):
@@ -191,7 +192,7 @@ def form_problems(action, values, row=None, choices=None, current=None):
     edits = [f for f in action.fields if f.current]
     if edits:
         current = form_current(action, row) if current is None else current
-        if all(values[f.name] == current.get(f.name, []) for f in edits):
+        if all(values[f.name] == current.get(f.name, [] if f.items else "") for f in edits):
             yield edits[0].name, "Nothing changed yet"
 
 
@@ -703,6 +704,47 @@ def app_rows(_):
     ]
 
 
+def probe_rows(_):
+    rows = []
+    for policy in ctl._probe_policies():
+        results = policy.get("last") or {}
+        passed = sum(r.get("ok") is True for r in results.values())
+        status = f"{passed}/{len(results)} passed" if results else "not tested"
+        rows.append({**policy, "key": f"{policy['scope']}:{policy['name']}",
+                     "target": policy["name"], "selected": policy.get("selected") or "-", "status": status})
+    return rows
+
+
+def _probe_set_argv(scope, name, values):
+    return ["probes", "set", scope, name, "--method", values["method"], "--url", values["url"],
+            "--candidates", ",".join(values["candidates"]), "--domains", ",".join(values["domains"])]
+
+
+def _probe_fields(current=None):
+    fields = [
+        Field("method", "Method", "HTTPS response or a public YouTube media sample", fixed=True, choices=_listed(("https", "youtube"))),
+        Field("url", "Test URL", "https://…; YouTube: a public video, without cookies"),
+        Field("candidates", "Candidates", "empty: all eligible outbounds, in their configured order", optional=True, items=True,
+              choices=lambda _: ctl._outbound_choices()),
+        Field("domains", "Site domains", "empty: site defaults; unused for rule/app policies", optional=True, items=True),
+    ]
+    return [replace(f, current=lambda r, name=f.name: current(r).get(name)) for f in fields] if current else fields
+
+
+def _probe_context(scope, row):
+    name = row["profile"] if scope == "app" else row["name"]
+    return next((p for p in ctl._probe_policies() if p["scope"] == scope and p["name"] == name), {})
+
+
+def _probe_context_action(scope):
+    return Action(
+        "p", "configure its probe policy…",
+        lambda r, v, _: _probe_set_argv(scope, r["profile"] if scope == "app" else r["name"], v),
+        when=ROW if scope == "app" else _runtime_rule,
+        fields=_probe_fields(lambda r: _probe_context(scope, r)),
+    )
+
+
 def _via_run_argv(v):
     return ["apps", "run", "--via", v["outbound"], "--", *shlex.split(v["command"])]
 
@@ -1079,6 +1121,31 @@ TABS = [
             Action("d", "remove it", lambda r, *_: ["proxy", "rules", "rm", r["name"]], when=_runtime_rule, confirm=True),
             Action("i", "rule sets and when each was fetched", lambda r, *_: ["proxy", "rulesets", "list"], mode="dialog", offered=_rule_sets),
             Action("u", "fetch the rule sets now", lambda r, *_: ["proxy", "rulesets", "update"], mode="dialog", offered=_rule_sets),
+            _probe_context_action("rule"),
+        ],
+    ),
+    Tab(
+        "probes",
+        "Probes",
+        _socks,
+        [("method", "Method"), ("scope", "Scope"), ("target", "Target"), ("selected", "Selected"), ("status", "Last test")],
+        probe_rows,
+        summary=lambda: "Cached results only. Test leaves routes unchanged; select keeps a passing exit and switches only on success. App changes apply on the next managed launch.",
+        actions=[
+            Action("n", "configure a probe policy…", lambda r, v, _: _probe_set_argv(v["scope"], v["name"], v), fields=[
+                Field("scope", "Scope", "site, runtime rule or managed app", fixed=True, choices=_listed(("site", "rule", "app"))),
+                Field("name", "Target", "site hostname, runtime rule name or app profile"),
+                *_probe_fields(),
+            ]),
+            Action("e", "edit its probe policy…", lambda r, v, _: _probe_set_argv(r["scope"], r["name"], v),
+                   when=ROW, fields=_probe_fields(lambda r: r)),
+            Action("t", "test without selecting…", lambda r, v, _: ["probes", "test", r["scope"], r["name"], *([v["candidate"]] if v["candidate"] else [])],
+                   when=ROW, fields=[Field("candidate", "Candidate", "empty: test every eligible candidate", optional=True, choices=lambda _: ctl._outbound_choices())], mode="dialog"),
+            Action("s", "select a passing exit (sticky)…", lambda r, v, _: ["probes", "select", r["scope"], r["name"], *([v["candidate"]] if v["candidate"] else [])],
+                   when=ROW, fields=[Field("candidate", "Candidate", "empty: keep the current exit if it passes, else try eligible exits", optional=True, choices=lambda _: ctl._outbound_choices())], mode="dialog"),
+            Action("r", "refresh its sticky selection", lambda r, *_: ["probes", "refresh", r["scope"], r["name"]], when=ROW, mode="dialog"),
+            Action("R", "refresh all saved policies", lambda r, *_: ["probes", "refresh"], mode="dialog"),
+            Action("d", "remove its probe policy", lambda r, *_: ["probes", "rm", r["scope"], r["name"]], when=ROW, confirm=True),
         ],
     ),
     Tab(
@@ -1478,6 +1545,7 @@ TABS = [
                 mode="pause",
                 offered=_via_offered,
             ),
+            _probe_context_action("app"),
         ],
     ),
 ]

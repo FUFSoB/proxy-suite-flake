@@ -458,6 +458,13 @@ lib.mkMerge [
             allowedUDPPortRanges = derived.proxyInboundRuntimePortRanges;
           }
         )
+        # Locally originated TProxy packets return through lo with their original
+        # uplink source. Strict reverse-path filtering otherwise drops the SYN.
+        (lib.mkIf (cfg.proxy.enable && globalTproxy.enable) {
+          extraReversePathFilterRules = ''
+            iifname "lo" meta mark ${toString globalTproxy.fwmark} meta l4proto { tcp, udp } fib saddr type local counter accept
+          '';
+        })
         # Gateway clients' diverted packets reach input with their original destination, and
         # carry a mark whose table has no route back. Only those: the LAN is not trusted.
         (lib.mkIf (tproxyLanSysctl != { }) (
