@@ -31,6 +31,14 @@ let
 in
 base.overrideAttrs (old: {
   patches = (old.patches or [ ]) ++ [ ./patches/xray-user-level-mark.patch ];
+  postPatch = (old.postPatch or "") + ''
+    dialer=transport/internet/system_dialer.go
+    sed -i '/^import ($/a\    "google.golang.org/protobuf/proto"' "$dialer"
+    # Xray 26.12.22 already imports session.
+    if ! grep -Fq '"github.com/xtls/xray-core/common/session"' "$dialer"; then
+      sed -i '/^import ($/a\    "github.com/xtls/xray-core/common/session"' "$dialer"
+    fi
+  '';
   passthru = (old.passthru or { }) // {
     userLevelMark = true;
   };
