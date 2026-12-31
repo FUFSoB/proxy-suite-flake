@@ -260,7 +260,7 @@ def _listeners(_):
 def _rule_matches(row):
     """What the selected runtime rule matches now, as `rules add` spells each."""
     rule = next((r for r in ctl._runtime_rules() if r["name"] == row["name"]), None)
-    return [f"{ctl.RULE_MATCH_SPELLING[kind]}{v}" for kind in ctl.RULE_MATCH_KINDS for v in rule.get(kind) or []] if rule else []
+    return list(ctl._rule_words(rule)) if rule else []
 
 
 def _group_listed(row):
@@ -423,7 +423,7 @@ def route_mode_options():
 
 
 def routing_rows(_):
-    return ctl._routing_rows()
+    return ctl._routing_rows(limit=None)
 
 
 def routing_summary():
@@ -1105,14 +1105,14 @@ TABS = [
                 "send it elsewhere…",
                 lambda r, v, _: ["proxy", "rules", "target", r["name"], v["target"]],
                 when=_runtime_rule,
-                fields=[Field("target", "Target", "proxy, direct, block or an outbound", choices=_targets)],
+                fields=[Field("target", "Target", "proxy, direct, block or an outbound", choices=_targets, current=lambda r: r["target"])],
             ),
             Action(
                 "y",
                 "set its priority…",
                 lambda r, v, _: ["proxy", "rules", "priority", r["name"], v["priority"]],
                 when=_runtime_rule,
-                fields=[Field("priority", "Priority", "lower goes first; the configuration's sections are at 100 to 500", number=True)],
+                fields=[Field("priority", "Priority", "lower goes first; the configuration's sections are at 100 to 500", number=True, current=lambda r: str(r["priority"]))],
             ),
             Action("plus", "move it up", lambda r, *_: ["proxy", "rules", "priority", r["name"], "up"], when=_runtime_rule),
             Action("minus", "move it down", lambda r, *_: ["proxy", "rules", "priority", r["name"], "down"], when=_runtime_rule),

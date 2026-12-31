@@ -5114,8 +5114,18 @@ def _routing_skipped():
     return {_s(x.get("name")): _s(x.get("why")) for x in skipped if isinstance(x, dict)}
 
 
+def _rule_words(rule):
+    for kind in RULE_MATCH_KINDS:
+        for value in rule.get(kind) or []:
+            prefix = RULE_MATCH_SPELLING[kind]
+            # Bare AS numbers and IPv4 literals would change kind on the next edit.
+            if kind == "domains" and (RULE_ASN.fullmatch(value) or re.fullmatch(r"[0-9.]+", value)):
+                prefix = "domain:"
+            yield f"{prefix}{value}"
+
+
 def _rule_matches(rule, limit=None):
-    words = [f"{RULE_MATCH_SPELLING[kind]}{v}" for kind in RULE_MATCH_KINDS for v in rule.get(kind) or []]
+    words = list(_rule_words(rule))
     if limit is not None and len(words) > limit:
         return ", ".join(words[:limit]) + f" and {len(words) - limit} more"
     return ", ".join(words)
@@ -5128,7 +5138,7 @@ def _section_empty(section):
     )
 
 
-def _routing_rows():
+def _routing_rows(limit=6):
     """The routing in match order: the configuration's sections and the runtime rules, as rows
     of {key, priority, name, target, matches, source, notes, runtime, disabled}."""
     skipped = _routing_skipped()
@@ -5141,7 +5151,7 @@ def _routing_rows():
                 "priority": rule["priority"],
                 "name": rule["name"],
                 "target": rule["target"],
-                "matches": _rule_matches(rule, 6) or "nothing yet",
+                "matches": _rule_matches(rule, limit) or "nothing yet",
                 "source": "runtime",
                 "notes": notes,
                 "runtime": True,
@@ -5154,7 +5164,7 @@ def _routing_rows():
             continue
         entries = [e for e in section.get("entries") or [] if isinstance(e, dict)]
         for n, entry in enumerate(entries):
-            matches = _rule_matches(entry, 6)
+            matches = _rule_matches(entry, limit)
             if not matches and section.get("id") != "direct":
                 continue
             if section.get("id") == "direct":
