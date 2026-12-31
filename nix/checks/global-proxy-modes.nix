@@ -239,6 +239,9 @@ in
       assert pkgs.lib.hasInfix "-6 rule add fwmark 1 table 100" tproxyManualStartScript;
       assert pkgs.lib.hasInfix "-6 rule del fwmark 1 table 100" tproxyManualStopScript;
       assert pkgs.lib.hasInfix "table inet singbox" tproxyManualNftRules;
+      # The local-default route makes marked destinations look local too. Only
+      # unmarked packets may take the local-host guard before TProxy.
+      assert pkgs.lib.hasInfix "meta mark != 1 fib daddr type local return" tproxyManualNftRules;
       # Only what the output chain marked, this host's own traffic: a neighbour routing
       # through this host is not handed the proxy.
       assert pkgs.lib.hasInfix

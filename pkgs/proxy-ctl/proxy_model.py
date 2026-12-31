@@ -32,7 +32,7 @@ def _die(message, status=1):
 
 
 # Clash API calls and systemctl spawns that several readers repeat within one load.
-MEMOIZED = ("_outbound_current", "_outbound_inventory", "_autoproxy_state", "_timer_next_run", "svc_state", "_wl", "_inbound_runtime_rows")
+MEMOIZED = ("_outbound_current", "_outbound_inventory", "_autoproxy_state", "_timer_next_run", "svc_state", "_wl", "_inbound_runtime_rows", "doctor_report", "doctor_last")
 # proxy_ctl as the CLI has it, before the patching below: its own tests put these back.
 CLI_FUNCTIONS = {name: getattr(ctl, name) for name in ("die", *MEMOIZED)}
 
@@ -42,10 +42,10 @@ _memo = {}  # (reader, args) -> result, cleared at the start of every load
 
 
 def _per_load(fn):
-    def wrapped(*args):
-        key = (fn, args)
+    def wrapped(*args, **kwargs):
+        key = (fn, args, tuple(sorted(kwargs.items())))
         if key not in _memo:
-            _memo[key] = fn(*args)
+            _memo[key] = fn(*args, **kwargs)
         return _memo[key]
 
     return wrapped
@@ -891,6 +891,39 @@ def _zapret_toggle(row, _, states):
     return ["zapret", "off" if states.get("proxy-suite-zapret") in UP_STATES else "on"]
 
 
+_DOCTOR_RESULT_ICONS = {"ok": "●", "warn": "◐", "bad": "✗", "skip": "○"}
+
+
+def _doctor_rows(_states):
+    report = ctl.doctor_report(quick=True)
+    return [
+        {
+            "key": check["name"],
+            "check": check["name"],
+            "result": f"{_DOCTOR_RESULT_ICONS.get(check['status'], '?')} {check['status']}",
+            "detail": check["detail"],
+        }
+        for check in report["checks"]
+    ]
+
+
+def _doctor_summary():
+    report = ctl.doctor_report(quick=True)
+    summary = f"verdict: {report['verdict']}"
+    last = ctl.doctor_last()
+    if last:
+        ago = max(int(time.time() - last[0]), 0)
+        when = f"{ago // 60}m{ago % 60:02d}s ago" if ago >= 60 else f"{ago}s ago"
+        summary += f" — auto-check {when}: {last[1]}"
+        if last[2]:
+            summary += f" ({last[2][-1]})"
+    if report["fixes"]:
+        summary += f" — {'; '.join(report['fixes'])}"
+    elif any(c["name"] == "pin" and c["status"] == "bad" for c in report["checks"]):
+        summary += " — press f to re-pin a healthy outbound"
+    return summary
+
+
 TABS = [
     Tab(
         "services",
@@ -951,6 +984,19 @@ TABS = [
                 mode="pause",
                 tty=True,
             ),
+        ],
+    ),
+    Tab(
+        "doctor",
+        "Doctor",
+        _socks,
+        [("check", "Check"), ("result", "Result"), ("detail", "Detail")],
+        _doctor_rows,
+        summary=_doctor_summary,
+        actions=[
+            Action("f", "fix: re-pin a healthy outbound", lambda r, *_: ["doctor", "--fix"], mode="dialog", confirm=True),
+            Action("F", "full report in a terminal", lambda r, *_: ["doctor"], mode="suspend"),
+            Action("n", "probe every entrypoint's TLS", lambda r, *_: ["proxy", "outbounds", "test", "--tls"], mode="dialog"),
         ],
     ),
     Tab(
@@ -1054,6 +1100,8 @@ TABS = [
             Action("p", "unpin it", lambda r, *_: ["proxy", "unpin", *_in_group(r)], when=lambda r: r["mark"] == "★"),
             Action("t", "test it", lambda r, *_: ["proxy", "outbounds", "test", r["tag"]], when=_exit, mode="dialog"),
             Action("ctrl+t", "test its download speed", lambda r, *_: ["proxy", "outbounds", "test", r["tag"], "--download"], when=_exit, mode="dialog"),
+            Action("Y", "test its TLS (sees DPI blocks)", lambda r, *_: ["proxy", "outbounds", "test", r["tag"], "--tls"], when=_exit, mode="dialog"),
+            Action("ctrl+y", "test TLS of all entrypoints", lambda r, *_: ["proxy", "outbounds", "test", "--tls"], mode="dialog"),
             Action(
                 "P",
                 "probe a domain through it…",

@@ -363,6 +363,38 @@ let
       };
     };
   };
+  # `proxy-ctl doctor --fix`, on a timer: entrypoints get DPI-intercepted periodically (TLS
+  # answered by a bogus certificate, or reset), and under TProxy DNS dies with the pin. The
+  # doctor re-pins only when the current pin's TLS probe fails; --quiet keeps silent runs
+  # out of the journal.
+  doctorUnit = lib.mkIf proxyEnabled {
+    services.proxy-suite.internal.services.proxy-suite-doctor = {
+      description = "proxy-suite doctor - re-pin a healthy outbound when the pin's TLS probe fails";
+      after = [
+        "proxy-suite-socks.service"
+        "network-online.target"
+      ];
+      serviceConfig = {
+        Type = "oneshot";
+        ExecStart = "${control.proxyCtl}/bin/proxy-ctl doctor --fix --quick --quiet";
+        Nice = 10;
+        NoNewPrivileges = true;
+        PrivateTmp = true;
+        PrivateDevices = true;
+        ProtectSystem = "strict";
+        ProtectHome = true;
+        ProtectClock = true;
+        ProtectControlGroups = true;
+        ProtectHostname = true;
+        ProtectKernelLogs = true;
+        ProtectKernelModules = true;
+        ProtectKernelTunables = true;
+        RestrictRealtime = true;
+        RestrictSUIDSGID = true;
+        LockPersonality = true;
+      };
+    };
+  };
 in
 lib.mkMerge [
   autoProxyUnits
@@ -370,6 +402,7 @@ lib.mkMerge [
   clashBrokerUnit
   connectionLogUnit
   aclUnit
+  doctorUnit
   {
     services.proxy-suite.internal = {
       # The GUI's pkexec needs its setuid wrapper.

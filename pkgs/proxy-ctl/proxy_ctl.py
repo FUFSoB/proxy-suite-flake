@@ -77,6 +77,10 @@ Changes and secrets need root or the userControl group.
   logs [unit...]                         follow logs (default: all proxy-suite units); in a
                                          terminal, in lnav: scroll back, G follows, q quits
   where <domain>                         how a domain is routed right now
+  doctor [--quick] [--fix] [--json] [--quiet]
+                                         is the proxy, its DNS and its pin working; --fix re-pins
+                                         the first healthy outbound when the pin is intercepted
+                                         (run from a timer); --quiet: print only what it fixed
   debug conns [--backend socks|tun|per-app-tun] [--host <domain|address>]... [--inbound <tag>]...
               [--stall <s>] [--interval <s>]
                                          the backend's connections as they open, stall and
@@ -98,8 +102,10 @@ Changes and secrets need root or the userControl group.
                                          add a copy of an outbound that connects through another
   proxy outbounds rm <tag>               remove a runtime outbound
   proxy outbounds disable|enable <tag>   exclude from automatic use (selection, autoProxy), or undo
-  proxy outbounds test [tag...] [--ping] [--delay] [--download]
-                                         test ping, delay, download speed (default: ping, delay)
+  proxy outbounds test [tag...] [--ping] [--delay] [--download] [--tls]
+                                         test ping, delay, download speed (default: ping, delay);
+                                         --tls: handshake each entrypoint with its SNI, CA-verified
+                                         (sees a DPI-blocked server a TCP ping still reaches)
   proxy outbounds rank [tag...] [--select]
                                          rank by latency (delay, then ping); --select pins the fastest
   proxy outbounds link <tag> [--qr|--json|--config]
@@ -2119,15 +2125,84 @@ def _clash_broker_server(path):
 # inventory: outbound-endpoints.json (servers; root and userControl only) and, on
 # sing-box, outbound-test.json (listener, selector, user tag -> backend tag).
 
-OUTBOUND_TESTS = ("ping", "delay", "download")
+OUTBOUND_TESTS = ("ping", "delay", "download", "tls")
 TEST_DOWNLOAD_HOST = "speed.cloudflare.com"
 # Cloudflare refuses 100 MB and more; the fetch stops at the time limit anyway.
 TEST_DOWNLOAD_PATH = "/__down?bytes=99000000"
 TEST_DOWNLOAD_SECONDS = 10
+# Handshakes with a middlebox in the path take about this long to fail; keep the
+# probes snappy enough for a TUI tab load.
+TLS_PROBE_TIMEOUT = 4
 
 
 def _runtime_file(name):
     return os.path.join(os.path.dirname(env("OUTBOUND_INVENTORY_FILE", f"{runtime_dir()}/proxy-suite-socks/outbounds.json")), name)
+
+
+def _share_tls_target(tag, shares=None):
+    """(server, port, sni) of an outbound's entrypoint for a TLS probe, from its share URL.
+
+    None when the outbound has no URL (declared as JSON, WARP, SSH) or speaks no
+    TLS there (hysteria2, plain): nothing meaningful to handshake with. A Reality
+    entrypoint answers with the camouflage site's certificate, which the system
+    CA store verifies like any other.
+    """
+    if shares is None:
+        try:
+            shares = _read_root_json(_runtime_file("outbound-share.json"), "outbounds").get("outbounds") or {}
+        except SystemExit:
+            return None
+    url = (shares.get(tag) or {}).get("url")
+    if not url:
+        return None
+    try:
+        parts = urllib.parse.urlsplit(url)
+        query = urllib.parse.parse_qs(parts.query)
+        server, security = parts.hostname, (query.get("security") or [""])[0]
+        port = parts.port or 443
+    except (ValueError, IndexError):
+        return None
+    if not server or security not in ("tls", "reality"):
+        return None
+    sni = (query.get("sni") or [""])[0] or server
+    return (server, port, sni)
+
+
+def _probe_tls(server, port, sni, timeout=TLS_PROBE_TIMEOUT):
+    """A TLS handshake with sni against the system CA store.
+
+    '<ms> ms' when the certificate verifies; 'bad cert' on a verification
+    failure (a middlebox answering for the server - what a DPI block looks
+    like); 'reset', 'refused', 'timeout', 'tls error', 'no DNS', 'failed'
+    otherwise.
+    """
+    import ssl
+
+    try:
+        family, kind, proto, _, addr = socket.getaddrinfo(server, port, type=socket.SOCK_STREAM)[0]
+    except (OSError, UnicodeError):
+        return "no DNS"
+    context = ssl.create_default_context()
+    start = time.monotonic()
+    try:
+        with socket.socket(family, kind, proto) as raw:
+            raw.settimeout(timeout)
+            raw.connect(addr)
+            with context.wrap_socket(raw, server_hostname=sni):
+                pass
+    except ssl.SSLCertVerificationError:
+        return "bad cert"
+    except ConnectionResetError:
+        return "reset"
+    except ConnectionRefusedError:
+        return "refused"
+    except (TimeoutError, socket.timeout):
+        return "timeout"
+    except ssl.SSLError:
+        return "tls error"
+    except OSError:
+        return "failed"
+    return f"{(time.monotonic() - start) * 1000:.0f} ms"
 
 
 def _test_ping(endpoint, timeout=3):
@@ -2208,6 +2283,309 @@ def _test_download(backend_tag, test):
     return "failed" if mbps is None else f"{mbps:.1f} Mbit/s"
 
 
+# --- doctor ---------------------------------------------------------------------
+#
+# One quick answer to "is the proxy, its DNS and its pin actually working", aimed at
+# the failure it exists to catch: an entrypoint the ISP intercepts (TLS answered by
+# a bogus certificate) or resets. Every dial through such a node then fails with
+# x509: certificate signed by unknown authority; under TProxy, DNS dies with it,
+# because port 53 is hijacked into the backend and DoT-853 rides the tunnel. A TCP
+# ping sees none of this - the middlebox completes handshakes happily.
+
+DOCTOR_PROBE_HOST = ("www.gstatic.com", 443)
+DOCTOR_DOT = ("1.1.1.1", 853, "cloudflare-dns.com")
+DOCTOR_PLAIN_DNS = ("1.1.1.1", "9.9.9.9")
+
+
+def _dns_a_rcode(server, port, name, timeout=3):
+    """(rcode, answer count) of an A/IN query over plain UDP; None on network failure."""
+    import struct
+
+    tid = os.urandom(2)
+    qname = b"".join(bytes([len(part)]) + part.encode("idna") for part in name.split(".")) + b"\x00"
+    query = tid + struct.pack(">HHHHH", 0x0100, 1, 0, 0, 0) + qname + struct.pack(">HH", 1, 1)
+    try:
+        family = socket.AF_INET6 if ":" in server else socket.AF_INET
+        with socket.socket(family, socket.SOCK_DGRAM) as s:
+            s.settimeout(timeout)
+            s.sendto(query, (server, port))
+            data, _ = s.recvfrom(512)
+    except OSError:
+        return None
+    if len(data) < 12 or data[:2] != tid:
+        return None
+    return (data[3] & 0x0F, struct.unpack(">H", data[6:8])[0])
+
+
+def _dns_canary(server, port=53):
+    """A random .invalid name must not resolve. 'clean', 'poisoned' (an answer where
+    there can be none), 'servfail' (rcode 2: the resolver's upstream is broken), or
+    'no answer'."""
+    name = f"proxy-doctor-{os.urandom(4).hex()}.invalid"
+    result = _dns_a_rcode(server, port, name)
+    if result is None:
+        return "no answer"
+    rcode, ancount = result
+    if ancount:
+        return "poisoned"
+    if rcode == 2:
+        return "servfail"
+    return "clean"
+
+
+def _resolv_nameservers():
+    """The first nameserver from /etc/resolv.conf: what a stub-using app resolves with."""
+    try:
+        text = read_text("/etc/resolv.conf")
+    except OSError:
+        return []
+    servers = []
+    for line in text.splitlines():
+        parts = line.split()
+        if len(parts) >= 2 and parts[0] == "nameserver":
+            servers.append(parts[1])
+        elif parts and parts[0] == "options" and "edns0" in parts:
+            break
+    return servers
+
+
+def _recv_exact(sock, count):
+    data = b""
+    while len(data) < count:
+        chunk = sock.recv(count - len(data))
+        if not chunk:
+            raise ConnectionError("closed")
+        data += chunk
+    return data
+
+
+def _socks_tls(host, port, listener, timeout=6):
+    """CONNECT+TLS to (host, port) through a no-auth SOCKS5 listener.
+
+    ('<ms> ms', '') on success, ('failure', 'why') otherwise. The SOCKS5 request is
+    by domain, so the backend does the lookup - its DNS is part of what is tested.
+    """
+    import ssl
+
+    proxy_host, proxy_port = listener
+    import ssl
+    import struct
+
+    start = time.monotonic()
+    try:
+        with socket.create_connection((proxy_host, proxy_port), timeout=timeout) as s:
+            s.settimeout(timeout)
+            s.sendall(b"\x05\x01\x00")
+            if _recv_exact(s, 2) != b"\x05\x00":
+                return ("no socks", "the listener refused no-auth")
+            s.sendall(b"\x05\x01\x00\x03" + bytes([len(host)]) + host.encode() + struct.pack(">H", port))
+            reply = _recv_exact(s, 4)
+            if reply[1] != 0:
+                return ("connect failed", f"SOCKS reply {reply[1]}")
+            if reply[3] == 1:
+                _recv_exact(s, 4 + 2)
+            elif reply[3] == 3:
+                _recv_exact(s, _recv_exact(s, 1)[0] + 2)
+            elif reply[3] == 4:
+                _recv_exact(s, 16 + 2)
+            context = ssl.create_default_context()
+            with context.wrap_socket(s, server_hostname=host):
+                pass
+    except (TimeoutError, socket.timeout):
+        return ("timeout", "")
+    except (ConnectionError, ConnectionRefusedError, ConnectionResetError, OSError) as e:
+        return ("failed", e.strerror or str(e))
+    return (f"{(time.monotonic() - start) * 1000:.0f} ms", "")
+
+
+def _listener_port():
+    """The local listener's port from the running config (mixed SOCKS); None when unreadable."""
+    try:
+        cfg = _read_root_json(_runtime_file("config.json"), "running config")
+    except SystemExit:
+        return None
+    for inbound in cfg.get("inbounds") or []:
+        if inbound.get("tag") == "mixed-in":
+            return inbound.get("port") or inbound.get("listen_port")
+    return None
+
+
+def _healthy_outbound(probe=None):
+    """First inventory-order outbound whose TLS probe succeeds; None when none do."""
+    probe = probe or _probe_tls
+    disabled = set(_outbound_disabled())
+    shares = read_json_or(_runtime_file("outbound-share.json"), {}).get("outbounds") or {}
+    tags = [t for t in _outbound_tags() if t not in disabled]
+    with ThreadPoolExecutor(max_workers=16) as pool:
+        results = {t: pool.submit(probe, *target) for t in tags if (target := _share_tls_target(t, shares))}
+        for t in tags:
+            if t in results and results[t].result().endswith(" ms"):
+                return t
+    return None
+
+
+def doctor_report(quick=False, fix=False):
+    """The battery: one dict per check, then a verdict. Check statuses: ok, warn, bad, skip.
+
+    All checks run concurrently; the slowest timeout bounds the whole report, so a
+    TUI tab load waits seconds, not their sum.
+    """
+    checks = []
+    fixes = []
+
+    def run(name, thunk):
+        checks.append((name, thunk))
+
+    inventory = read_json_or(env("OUTBOUND_INVENTORY_FILE", f"{runtime_dir()}/proxy-suite-socks/outbounds.json"), {})
+    pinned = inventory.get("pinned")
+    shares = read_json_or(_runtime_file("outbound-share.json"), {}).get("outbounds") or {}
+    pin_target = _share_tls_target(pinned, shares) if isinstance(pinned, str) else None
+
+    def proxy_check():
+        if svc_active("proxy-suite-socks"):
+            return ("ok", "active")
+        return ("bad", "not active - run: proxy-ctl proxy on")
+
+    run("proxy", proxy_check)
+    # Read synchronously: the dns-plain check's detail depends on it, and the
+    # checks themselves run concurrently.
+    tproxy_state = svc_state("proxy-suite-tproxy") if svc_exists("proxy-suite-tproxy") else "off"
+    tproxy_on = tproxy_state == "active"
+    run("tproxy", lambda: ("ok", "on - port 53 and DoT ride the proxy; its health is DNS's" if tproxy_on else "off"))
+    if pin_target:
+        def pin_check():
+            result = _probe_tls(*pin_target)
+            if result.endswith(" ms"):
+                return ("ok", f"{pinned}: {result}")
+            return ("bad", f"{pinned}: {result} - the pin's entrypoint is intercepted or down")
+
+        run("pin", pin_check)
+    else:
+        checks.append(("pin", lambda: ("skip", "no top-level pin: the selection picks")))
+
+    def stub_check():
+        servers = _resolv_nameservers()
+        if not servers:
+            return ("skip", "no nameserver in /etc/resolv.conf")
+        outcome = _dns_canary(servers[0])
+        status = {"clean": "ok", "poisoned": "bad", "servfail": "warn"}.get(outcome, "warn")
+        return (status, f"via {servers[0]}: {outcome}")
+
+    run("dns-stub", stub_check)
+
+    def plain_check():
+        outcomes = {s: _dns_canary(s) for s in DOCTOR_PLAIN_DNS}
+        worst = "ok"
+        if any(o == "poisoned" for o in outcomes.values()):
+            worst = "bad"
+        elif any(o != "clean" for o in outcomes.values()):
+            worst = "warn"
+        where = "the hijacked path" if tproxy_on else "direct"
+        detail = ", ".join(f"{s}: {o}" for s, o in outcomes.items())
+        if worst == "ok" and tproxy_on:
+            detail += " (answered by the backend's resolver)"
+        return (worst, f"{where} - {detail}")
+
+    run("dns-plain", plain_check)
+    run("dot", lambda: (("ok", f"{DOCTOR_DOT[0]}: reachable") if (r := _probe_tls(*DOCTOR_DOT)).endswith(" ms") else ("bad", f"{DOCTOR_DOT[0]}: {r}")))
+    if not quick:
+        def nodes_check():
+            disabled = set(_outbound_disabled())
+            tags = [t for t in _outbound_tags() if t not in disabled and _share_tls_target(t, shares)]
+            with ThreadPoolExecutor(max_workers=16) as pool:
+                results = {t: pool.submit(_probe_tls, *_share_tls_target(t, shares)) for t in tags}
+                bad = [(t, f.result()) for t, f in results.items() if not f.result().endswith(" ms")]
+            if not bad:
+                return ("ok", f"all {len(tags)} TLS entrypoints healthy")
+            shown = ", ".join(f"{t} ({r})" for t, r in bad[:5])
+            more = f", +{len(bad) - 5} more" if len(bad) > 5 else ""
+            return ("warn", f"{len(bad)} of {len(tags)} bad: {shown}{more}")
+
+        run("nodes", nodes_check)
+
+    listener = _listener_port()
+
+    def fetch_check():
+        if not listener:
+            return ("skip", f"cannot read the running config - {ask_group()}")
+        result, why = _socks_tls(*DOCTOR_PROBE_HOST, ("127.0.0.1", listener))
+        if result.endswith(" ms"):
+            return ("ok", f"via 127.0.0.1:{listener}: {result}")
+        return ("bad", f"via 127.0.0.1:{listener}: {result}{(' - ' + why) if why else ''}")
+
+    run("fetch", fetch_check)
+
+    with ThreadPoolExecutor(max_workers=len(checks) or 1) as pool:
+        futures = [(name, pool.submit(thunk)) for name, thunk in checks]
+        done = [{"name": name, "status": result[0], "detail": result[1]} for name, result in ((n, f.result()) for n, f in futures)]
+
+    if fix:
+        pin_row = next((c for c in done if c["name"] == "pin"), None)
+        if pin_row and pin_row["status"] == "bad":
+            healthy = _healthy_outbound()
+            if healthy:
+                try:
+                    _start_pin_unit(healthy)
+                    fixes.append(f"pinned {healthy} (was {pinned})")
+                except SystemExit:
+                    fixes.append(f"pinning {healthy} failed - see: proxy-ctl logs {PIN_UNIT.rstrip('@')}")
+            else:
+                fixes.append("no healthy outbound to pin - the whole subscription is unreachable")
+
+    verdict = "bad" if any(c["status"] == "bad" for c in done) else "warn" if any(c["status"] == "warn" for c in done) else "ok"
+    return {"verdict": verdict, "checks": done, "fixes": fixes}
+
+
+# What the last doctor run saw and did, for the front ends and for answering "what
+# did the timer do": written next to the outbound inventory, world-readable.
+DOCTOR_STATE = "doctor.json"
+DOCTOR_STATE_FIXES = 10
+
+
+def _doctor_state_path():
+    return os.path.join(os.path.dirname(env("OUTBOUND_INVENTORY_FILE", f"{runtime_dir()}/proxy-suite-socks/outbounds.json")), DOCTOR_STATE)
+
+
+def doctor_last():
+    """(when, verdict, fixes) of the last run that could write the state file, or None."""
+    state = read_json_or(_doctor_state_path(), {})
+    if not state.get("when"):
+        return None
+    return (state["when"], state.get("verdict") or "", [str(f) for f in state.get("fixes") or []])
+
+
+def _doctor_write_state(report):
+    try:
+        state = read_json_or(_doctor_state_path(), {})
+        stamp = datetime.datetime.now().astimezone().isoformat(timespec="seconds")
+        fixes = (state.get("fixes") or [])[-(DOCTOR_STATE_FIXES - 1):] + [f"{stamp} {f}" for f in report["fixes"]]
+        text = json.dumps({"when": time.time(), "verdict": report["verdict"], "fixes": fixes}, ensure_ascii=False)
+        _spool_write(_doctor_state_path(), text, mode=0o644)
+    except OSError:
+        pass  # A user-run doctor cannot write the root-owned runtime dir: the state is root's log.
+
+
+def cmd_doctor(*args):
+    flags = {a for a in args if a.startswith("-")}
+    if flags - {"--json", "--quick", "--fix", "--quiet"} or any(not a.startswith("-") for a in args):
+        usage("doctor [--json] [--quick] [--fix] [--quiet]")
+    quiet = "--quiet" in flags
+    report = doctor_report(quick="--quick" in flags, fix="--fix" in flags)
+    _doctor_write_state(report)
+    if "--json" in flags:
+        print(json.dumps(report, ensure_ascii=False, indent=2))
+        return
+    if quiet and not report["fixes"]:
+        return
+    width = max(len(c["name"]) for c in report["checks"])
+    print("proxy-suite doctor")
+    for check in report["checks"]:
+        print(f"  {check['name']:<{width}}  {check['status']:<4} {check['detail']}")
+    print(f"verdict: {report['verdict']}")
+    for fix_line in report["fixes"]:
+        print(f"fixed:   {fix_line}")
+
+
 def cmd_outbounds_test(*args):
     flags = [a for a in args if a.startswith("-")]
     for flag in flags:
@@ -2230,6 +2608,14 @@ def cmd_outbounds_test(*args):
             notes.append(f"ping: cannot read the servers - {ask_group()}.")
         except (OSError, ValueError):
             pass
+    tls_targets = {}
+    if "tls" in tests:
+        try:
+            shares = _read_root_json(_runtime_file("outbound-share.json"), "outbounds").get("outbounds") or {}
+            tls_targets = {t: _share_tls_target(t, shares) for t in tags}
+        except SystemExit:
+            notes.append(f"tls: cannot read the share URLs - {ask_group()}.")
+            tests.remove("tls")
     test = {}
     if "delay" in tests or "download" in tests:
         try:
@@ -2245,6 +2631,9 @@ def cmd_outbounds_test(*args):
     def cell(kind, tag):
         if kind == "ping":
             return _test_ping(endpoints.get(tag))
+        if kind == "tls":
+            target = tls_targets.get(tag)
+            return "-" if not target else _probe_tls(*target)
         if not backend.get(tag):
             return "-"
         if kind == "delay":
@@ -8750,6 +9139,7 @@ COMMANDS = {
     "inbounds": cmd_inbounds,
     "where": cmd_where,
     "debug": cmd_debug,
+    "doctor": cmd_doctor,
     "__complete": cmd_complete,
 }
 

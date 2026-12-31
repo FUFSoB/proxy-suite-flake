@@ -1069,15 +1069,15 @@ let
       };
     }
     {
-      enable = proxyInboundsEnabled;
-      name = serviceNames.inboundStats;
+      enable = proxyEnabled;
+      name = "proxy-suite-doctor";
       value = {
-        description = "proxy-suite per-user inbound traffic collection";
+        description = "Periodic proxy-suite health check: re-pin when the pin's entrypoint is intercepted";
         wantedBy = [ "timers.target" ];
         timerConfig = {
           # OnActiveSec, not OnBootSec: see the autoProxy timer.
-          OnActiveSec = "5m";
-          OnUnitActiveSec = "5m";
+          OnActiveSec = "3m";
+          OnUnitActiveSec = "3m";
         };
       };
     }
