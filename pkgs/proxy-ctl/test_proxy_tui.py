@@ -442,6 +442,20 @@ class TuiTest(unittest.TestCase):
             self.assertNotIn("d", app.screen.active_bindings)
             await pilot.press("p", "t", "d")
             self.assertEqual(self.ran, [["proxy", "pin", "a"], ["proxy", "outbounds", "test", "a"]])
+            # Feed real CLI output through the completion and refresh path.
+            with mock.patch.multiple(
+                ctl, read_json=lambda path: {"outbounds": {"a": "A", "b": "B"}},
+                _test_ping=lambda endpoint: "7 ms", _test_delay=lambda tag, url: "123 ms" if tag == "A" else "timeout",
+            ), contextlib.redirect_stdout(io.StringIO()) as output:
+                ctl.cmd_outbounds_test()
+            app.finish("test all", ["proxy", "outbounds", "test"], None, False, output.getvalue().splitlines(), 0)
+            await self.settle(app, pilot)
+            self.assertEqual(str(app.table().get_cell("a", "latency")), "123 ms")
+            self.assertEqual(str(app.table().get_cell("b", "latency")), "timeout")
+            app.finish("test a", self.ran[-1], None, False, ["  TAG         PING", "  a           9 ms  1/1"], 0)
+            await self.settle(app, pilot)
+            self.assertEqual(str(app.table().get_cell("a", "latency")), "ping 9 ms")
+            self.assertEqual(str(app.table().get_cell("b", "latency")), "timeout")
             await pilot.press("down", "p", "d")
             self.assertEqual(self.ran.pop(), ["proxy", "unpin"])
             self.ran.clear()

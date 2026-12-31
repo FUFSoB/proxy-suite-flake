@@ -13,6 +13,7 @@ import stat
 import subprocess
 import tempfile
 import traceback
+from dataclasses import replace
 
 from rich.text import Text
 from textual import work
@@ -177,6 +178,29 @@ def cell(name, value):
     if name == "state":
         return Text(f"{STATE_ICONS.get(value, '?')} {value}", style=STATE_STYLES.get(value, ""))
     return Text(value, style=CELL_STYLES.get(value, ""))
+
+
+def outbound_latencies(lines):
+    # CLI rows finish out of order; use header offsets so tags may contain spaces.
+    lines = iter(lines)
+    for header in lines:
+        if re.fullmatch(r"  TAG +(?:PING(?: +DELAY)?|DELAY|LATENCY) *", header):
+            break
+    else:
+        return
+    first, last = header.split()[1], header.split()[-1]
+    start, end = header.index(first), header.index(last)
+    for line in lines:
+        if not line.startswith("  ") or not line[:start].endswith("  "):
+            continue
+        tag = line[2:start].rstrip()
+        values = re.sub(r"\s+\d+/\d+$", "", line).rstrip()
+        value = values[end:].strip()
+        if first == "PING" and (last == "PING" or value == "-"):
+            ping = values[start:end].strip() if end != start else value
+            value = f"ping {ping}" if ping and ping != "-" else "-"
+        if tag and value:
+            yield tag, value
 
 
 def table_cell(name, value):
@@ -829,6 +853,9 @@ class ProxyTui(App):
         super().__init__()
         self.states = _read_states()
         self.tabs = {t.id: t for t in TABS}
+        self.latencies = {}
+        tab = self.tabs["outbounds"]
+        self.tabs[tab.id] = replace(tab, columns=[*tab.columns[:2], ("latency", "Latency"), *tab.columns[2:]])
         self.shown = model.available_tabs(self.states)
         self.rows = {}  # tab id -> {row key: row}
         self.filters = {}  # tab id -> text
@@ -956,6 +983,9 @@ class ProxyTui(App):
             self.feedback("cannot read service states: showing the last good read", False)
             return
         rows = model.unique_keys(rows)
+        if tab_id == "outbounds":
+            for row in rows:
+                row["latency"] = self.latencies.get(row["tag"], "")
         self.loaded[tab_id] = (states, visible, status, rows, summary)
         self.states, self.status = states, status
         # A read root could do: ! retries runs, not reads, so the way out is the whole TUI under sudo.
@@ -991,7 +1021,7 @@ class ProxyTui(App):
                 for name, _ in tab.columns:
                     value = table_cell(name, r.get(name))
                     if table.get_cell(r["key"], name) != value:
-                        table.update_cell(r["key"], name, value)
+                        table.update_cell(r["key"], name, value, update_width=name == "latency")
             self.selection_changed()
             return
         selected = self.selected_key(tab_id)
@@ -1239,6 +1269,8 @@ class ProxyTui(App):
         # The bar is on screen for anyone to see: a link in it, copied or in an error, blanked.
         message = f"{model.redact(last)}  ({command})" if last else command
         self.last_output = (command, "\n".join(out))
+        if argv[:2] == ["proxy", "outbounds"] and argv[2:3] in (["test"], ["rank"]):
+            self.latencies.update(outbound_latencies(out))
         if status == -signal.SIGTERM and dialog:
             self.feedback(f"stopped: {command}", False)
             return
