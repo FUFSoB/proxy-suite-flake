@@ -1,18 +1,6 @@
 --- a/transport/internet/system_dialer.go
 +++ b/transport/internet/system_dialer.go
-@@ -6,8 +6,11 @@
- 	"syscall"
- 	"time"
- 
-+	"google.golang.org/protobuf/proto"
-+
- 	"github.com/xtls/xray-core/common/errors"
- 	"github.com/xtls/xray-core/common/net"
-+	"github.com/xtls/xray-core/common/session"
- 	"github.com/xtls/xray-core/features/dns"
- 	"github.com/xtls/xray-core/features/outbound"
- )
-@@ -46,8 +49,32 @@
+@@ -48,8 +48,32 @@
  	}
  }
  
