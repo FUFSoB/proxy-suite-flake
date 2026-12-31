@@ -87,6 +87,9 @@ in
       assert pkgs.lib.hasInfix "interval=21600" subscriptionWithStaticStartScript;
       assert pkgs.lib.hasInfix ".updateIntervalHours" subscriptionOnlyUpdateScript;
       assert pkgs.lib.hasInfix "_proxy_suite_prune_subscription_meta" subscriptionOnlyUpdateScript;
+      # A failed fetch goes through the helper that spares the timer's run a still-cached one.
+      assert pkgs.lib.hasInfix "_proxy_suite_subscription_fetch_failed community"
+        subscriptionOnlyUpdateScript;
       true
     )
 

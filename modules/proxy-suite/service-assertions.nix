@@ -416,6 +416,23 @@ let
     (requireEnabled globalTun.enable proxyEnabled
       "proxy-suite: proxy.tun.enable requires proxy.enable = true"
     )
+    (mkAssertion
+      (
+        proxyCfg.guestTproxyPort == null
+        || (
+          proxyEnabled
+          && constants.privileged
+          && pureXrayEnabled
+          && proxyCfg.selection == "first"
+          && proxyCfg.dns.remote.type == "tcp"
+          && builtins.match "[0-9]+\\.[0-9]+\\.[0-9]+\\.[0-9]+" proxyCfg.dns.remote.address != null
+          && proxyCfg.guestTproxyPort != globalTproxy.port
+          && proxyCfg.guestTproxyPort != proxyCfg.listener.port
+          && proxyCfg.guestTproxyPort < 65535
+        )
+      )
+      "proxy-suite: guestTproxyPort requires privileged Xray, first selection, a numeric IPv4 TCP remote DNS server and two dedicated loopback ports"
+    )
     (requireEnabled globalTproxy.enable proxyEnabled
       "proxy-suite: proxy.tproxy.enable requires proxy.enable = true"
     )

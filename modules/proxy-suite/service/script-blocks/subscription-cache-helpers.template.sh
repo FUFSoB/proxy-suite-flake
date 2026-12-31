@@ -210,6 +210,17 @@ _proxy_suite_drop_stale_subscription_cache() {
   echo "proxy-suite: subscription '$tag' has a new URL or fetch settings; dropped its cache" >&2
 }
 
+# A failed fetch, $1 its tag. The timer's run ("due") only warns while the old cache is still
+# valid: the proxy keeps using it, and one dead server should not fail the unit. A manual
+# update, or a subscription with nothing cached, still fails.
+_proxy_suite_subscription_fetch_failed() {
+  if [ "${SUB_UPDATE_MODE:-}" = due ] && _proxy_suite_valid_subscription_cache "$SUB_CACHE_DIR/$1.json"; then
+    echo "proxy-suite: warning: keeping the cached servers of subscription '$1'" >&2
+  else
+    FAILED=1
+  fi
+}
+
 # $1 tag, $2 file holding the subscription URL, then the fetcher's flags. Writes the cache
 # atomically, <tag>.links for proxy-ctl to share, <tag>.fingerprint and the metadata. Through
 # the tunnel; directly past the kill switch only with no cache, which has no proxy to fetch

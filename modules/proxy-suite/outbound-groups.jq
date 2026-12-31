@@ -101,7 +101,8 @@ def glob_regex: "^" + (gsub("(?<c>[.+^$()\\[\\]{}|\\\\])"; "\\\(.c)") | gsub("\\
     # its subscriptions and patterns pull in.
     | .groups[$g] = {strategy: $cfg.strategy, failback: ($cfg.failback != false), interval: $every,
                      members: $all, listed: [($cfg.outbounds // [])[] | select(. != $g)],
-                     pinned: $pinned, runtime: ($cfg.runtime // false)}
+                     pinned: $pinned, runtime: ($cfg.runtime // false),
+                     fastestRepin: ($cfg.fastestRepin == true)}
     | .outbounds += [
         if ($cfg.strategy == "urltest" or ($cfg.strategy == "failover" and ($watched | not))) and $pinned == "" then
           {type: "urltest", tag: $g, outbounds: $usable, url: $url, interval: $every, tolerance: $tolerance}

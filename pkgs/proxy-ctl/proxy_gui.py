@@ -961,7 +961,7 @@ class Form:
             row.set_selected(names.index(value) + 1 if value in names else 0)
             row.connect("notify::selected", lambda *_: self.update())
         else:
-            row = Adw.EntryRow(title=title, text=value, activates_default=True)
+            row = (Adw.PasswordEntryRow if f.secret else Adw.EntryRow)(title=title, text=value, activates_default=True)
             if f.number:
                 row.set_input_purpose(Gtk.InputPurpose.DIGITS)
             row.connect("changed", lambda *_: self.update())
@@ -1381,7 +1381,7 @@ class Window(Adw.ApplicationWindow):
             with_values()
             return
         def ran(values):
-            self.typed[action.label] = values
+            self.typed[action.label] = {k: v for k, v in values.items() if k not in {f.name for f in action.fields if f.secret}}
             with_values(values)
 
         title = cap(action.label.removesuffix("…"))
@@ -1651,7 +1651,7 @@ class ProxySuiteGui(Adw.Application):
         """The tab as this user reads it; what only root can read, through pkexec when actions run as root:
         once, and again on fresh_root."""
         rows, summary = model.load_tab(tab, states)
-        if not model.needs_root(summary.splitlines(), 1):
+        if tab.declared or not model.needs_root(summary.splitlines(), 1):
             return rows, summary
         if not elevated:
             return rows, summary + "\nCtrl+E: read and run as root"
@@ -1748,7 +1748,7 @@ class ProxySuiteGui(Adw.Application):
         root, or the elevated toggle: through pkexec. Never `apps run`, which is per user.
         stdin: text proxy-ctl reads (argv says "-"), kept out of argv and pkexec's log."""
         # "wrap" is proxy-ctl's alias of `apps run`: never as root either. `apps add`/`rm` may be.
-        root = (root or self.elevated()) and argv[:2] != ["apps", "run"] and argv[:1] != ["wrap"]
+        root = (root or self.elevated()) and not model.is_command(argv) and argv[:2] != ["apps", "run"] and argv[:1] != ["wrap"]
         # Only ever shown (toast, dialog title, notification): credentials blanked.
         command = model.shown(argv, "pkexec" if root else None)
         retry_argv = argv
@@ -1790,7 +1790,7 @@ class ProxySuiteGui(Adw.Application):
         last = last_line(out)
         text = "\n".join(out)
         output = (command, text)
-        retry = (lambda: self.run_argv(mode, retry_argv, win, root=True, stdin=stdin)) if model.needs_root(out, status) else None
+        retry = (lambda: self.run_argv(mode, retry_argv, win, root=True, stdin=stdin)) if model.needs_root(out, status, retry_argv) else None
         if win is not None:
             win.last_output = output
             win.last_retry = retry

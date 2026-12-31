@@ -761,8 +761,176 @@ class GroupWatchTest(EnvTest):
         self.assertEqual(saved("priority.json"), {"g": 20})
 
 
-# The verdict table, fed tuples measured on a real censored network.
-class ProbeVerdictTest(unittest.TestCase):
+# The probe-and-repin group machinery: the pure-Xray watcher, and the command.
+class GroupRepinTest(EnvTest):
+    def setUp(self):
+        super().setUp()
+        os.environ["RUNTIME_DIR"] = self.dir
+        self.latency = {"usa-1": 120, "usa-2": 80, "usa-3": 200}
+        self.pins = []
+        self.clock = [0.0]
+        inventory = {
+            "url": "https://t",
+            "selection": "first",
+            "disabled": [],
+            "tags": ["usa-1", "usa-2", "usa-3"],
+            "groups": {"usa": {"strategy": "failover", "failback": True, "interval": "30s",
+                               "members": ["usa-1", "usa-2", "usa-3"], "pinned": "", "fastestRepin": False}},
+        }
+        self.write("proxy-suite-socks/outbounds.json", inventory)
+        os.environ["OUTBOUND_INVENTORY_FILE"] = self.path("proxy-suite-socks/outbounds.json")
+        shares = {tag: {"url": f"vless://u@{tag}.test:443?security=tls"} for tag in self.latency}
+        self.write("proxy-suite-socks/outbound-share.json", {"outbounds": shares})
+        os.environ["RUNTIME_OUTBOUNDS_DIR"] = self.path("obd")
+        os.makedirs(self.path("obd"))
+
+    def probe(self, server, port, sni, timeout=4):
+        tag = server.removesuffix(".test")
+        ms = self.latency.get(tag)
+        return f"{ms} ms" if ms is not None else "reset"
+
+    def watch(self, **kwargs):
+        return ctl.XrayGroupWatch(probe=self.probe, clock=lambda: self.clock[0], wall=lambda: 1000.0, **kwargs)
+
+    def pin(self, member):
+        """A group pin as the pin unit leaves it: in the inventory file, where every
+        reader looks."""
+        inventory = ctl._outbound_inventory()
+        inventory["groups"]["usa"]["pinned"] = member
+        self.write("proxy-suite-socks/outbounds.json", inventory)
+
+    def test_repin_pins_the_fastest_healthy_member(self):
+        started = []
+        self.patch("_start_pin_unit", lambda tag: started.append(tag))
+        # No pin: the fastest healthy member wins over the declared order.
+        winner, detail = ctl._repin_group("usa", probe=self.probe, start=started.append)
+        self.assertEqual(winner, "usa-2")  # 80 ms beats 120 and 200, and usa-1 comes first
+        self.assertIn("80 ms", detail)
+        self.assertEqual(started, ["usa/usa-2"])
+
+    def test_repin_honors_a_pin_without_force(self):
+        started = []
+        self.pin("usa-1")
+        winner, detail = ctl._repin_group("usa", probe=self.probe, start=started.append)
+        self.assertIsNone(winner)
+        self.assertIn("usa-1", detail)
+        self.assertEqual(started, [])
+
+    def test_repin_force_overrides_the_pin(self):
+        started = []
+        self.pin("usa-1")
+        winner, _ = ctl._repin_group("usa", probe=self.probe, force=True, start=started.append)
+        self.assertEqual(winner, "usa-2")
+
+    def test_repin_with_no_healthy_member_keeps_quiet(self):
+        self.latency.clear()
+        started = []
+        winner, detail = ctl._repin_group("usa", probe=self.probe, start=started.append)
+        self.assertIsNone(winner)
+        self.assertIn("no member passed", detail)
+
+    def test_repin_command_reports_and_fails_cleanly(self):
+        started = []
+        self.patch("_start_pin_unit", lambda tag: started.append(tag))
+        self.patch("_probe_tls", self.probe)
+        out = ok(ctl.cmd_groups, "repin", "usa")
+        self.assertIn("usa: pinned usa-2", out)
+        self.assertEqual(json.loads(ok(ctl.cmd_groups, "repin", "usa", "--json"))["pinned"], "usa-2")
+        # A pinned group is the holder's: the command says so instead of re-picking.
+        self.pin("usa-1")
+        status, out, err = run(ctl.cmd_groups, "repin", "usa")
+        self.assertEqual(status, 1)
+        self.assertIn("pinned to usa-1", out + err)
+        self.assertEqual(json.loads(ok(ctl.cmd_groups, "repin", "usa", "--json", "--force"))["pinned"], "usa-2")
+
+    def test_xray_watch_moves_a_failover_group_off_a_dead_member(self):
+        started = []
+        watch = self.watch(start=started.append)
+        inventory = ctl._outbound_inventory()
+        self.clock[0] += 30
+        # Xray dials the first member already: nothing to pin while it works.
+        self.assertEqual(watch.step(inventory), [])
+        self.assertEqual(started, [])
+        # The member it uses dies: two misses take it down, and a healthy survivor is pinned.
+        self.latency["usa-1"] = None
+        self.clock[0] += 30
+        self.assertEqual(watch.step(inventory), [])
+        self.clock[0] += 30
+        self.assertEqual(watch.step(inventory), [("usa", "usa-2")])
+        self.assertEqual(started, ["usa/usa-2"])
+
+    def test_xray_watch_fastest_repin_picks_by_latency(self):
+        started = []
+        watch = self.watch(start=started.append)
+        inventory = ctl._outbound_inventory()
+        inventory["groups"]["usa"]["fastestRepin"] = True
+        self.write("proxy-suite-socks/outbounds.json", inventory)
+        # The member in use dies: the fastest survivor wins, not the next in declared order.
+        self.latency["usa-1"] = None
+        self.latency["usa-2"] = 200
+        self.latency["usa-3"] = 80  # declared order would take usa-2
+        self.clock[0] += 30
+        self.assertEqual(watch.step(ctl._outbound_inventory()), [])
+        self.clock[0] += 30
+        self.assertEqual(watch.step(ctl._outbound_inventory()), [("usa", "usa-3")])
+        self.assertEqual(started, ["usa/usa-3"])
+        # Without it, the same outage moves to the next member in declared order.
+        started.clear()
+        watch = self.watch(start=started.append)
+        inventory = ctl._outbound_inventory()
+        inventory["groups"]["usa"]["fastestRepin"] = False
+        self.write("proxy-suite-socks/outbounds.json", inventory)
+        self.clock[0] += 30
+        # A fresh watcher rides the 2-miss rule, then declared order picks usa-2.
+        self.assertEqual(watch.step(ctl._outbound_inventory()), [])
+        self.clock[0] += 30
+        self.assertEqual(watch.step(ctl._outbound_inventory()), [("usa", "usa-2")])
+        self.assertEqual(started, ["usa/usa-2"])
+
+    def test_xray_watch_leaves_pins_and_urltest_alone(self):
+        started = []
+        watch = self.watch(start=started.append)
+        inventory = ctl._outbound_inventory()
+        self.pin("usa-3")
+        self.clock[0] += 30
+        self.assertEqual(watch.step(ctl._outbound_inventory()), [])
+        self.assertEqual(started, [])
+        inventory = ctl._outbound_inventory()
+        inventory["groups"]["usa"].update(pinned="", strategy="urltest")
+        self.write("proxy-suite-socks/outbounds.json", inventory)
+        self.clock[0] += 30
+        self.assertEqual(watch.step(ctl._outbound_inventory()), [])
+
+    def test_xray_watch_a_hint_tests_and_moves_at_once(self):
+        started = []
+        watch = self.watch(start=started.append)
+        inventory = ctl._outbound_inventory()
+        self.latency["usa-1"] = None
+        watch.step(inventory)  # its own interval picks usa-2 already
+        started.clear()
+        self.latency["usa-2"] = None
+        watch.step(inventory, hinted=["usa-2"])
+        self.assertEqual(started, ["usa/usa-3"])
+
+    def test_xray_currently_reads_pins_from_the_inventory(self):
+        self.assertEqual(ctl.XrayGroupWatch.currently(), {"usa": "usa-1"})
+        self.pin("usa-3")
+        self.assertEqual(ctl.XrayGroupWatch.currently(), {"usa": "usa-3"})
+
+    def test_watch_picks_the_xray_loop_when_the_backend_says_so(self):
+        with mock.patch.dict(os.environ, {"PROXY_BACKEND": "xray"}):
+            self.assertTrue(ctl._watch_xray())
+        with mock.patch.dict(os.environ, {"PROXY_BACKEND": "sing-box"}):
+            self.assertFalse(ctl._watch_xray())
+        with mock.patch.dict(os.environ, {"PROXY_BACKEND": ""}), \
+                mock.patch.object(ctl, "_clash", lambda *a, **k: (200, {})):
+            self.assertFalse(ctl._watch_xray())
+        with mock.patch.dict(os.environ, {"PROXY_BACKEND": ""}), \
+                mock.patch.object(ctl, "_clash", lambda *a, **k: (0, None)):
+            self.assertTrue(ctl._watch_xray())
+
+
+
     def expect(self, want, direct, via):
         self.assertEqual(ctl._probe_verdict(direct, via), want, (direct, via))
 
@@ -2606,8 +2774,8 @@ class OutboundTestTest(EnvTest):
         self.write("outbound-endpoints.json", {"own-vps": {"server": "127.0.0.1", "port": 9, "network": "udp"}})
         out = ok(ctl.cmd_outbounds, "test", "--ping", "--delay", "--download")
         self.assertRegex(out, r"(?m)^  TAG +PING +DELAY +DOWNLOAD$")
-        self.assertRegex(out, r"(?m)^  own-vps +udp +88 ms +12\.3 Mbit/s$")
-        self.assertRegex(out, r"(?m)^  de +- +failed +12\.3 Mbit/s$")
+        self.assertRegex(out, r"(?m)^  own-vps +udp +88 ms +12\.3 Mbit/s +1/3$")
+        self.assertRegex(out, r"(?m)^  de +- +failed +12\.3 Mbit/s +2/3$")
         self.assertTrue(any(c[1].startswith("/proxies/own-vps/delay?") and "t.test" in c[1] for c in self.calls))
         # Downloads switch the test selector, one outbound at a time, in order.
         puts = [c for c in self.calls if c[0] == "PUT"]

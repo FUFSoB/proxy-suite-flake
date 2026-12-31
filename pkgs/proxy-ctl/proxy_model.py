@@ -32,7 +32,7 @@ def _die(message, status=1):
 
 
 # Clash API calls and systemctl spawns that several readers repeat within one load.
-MEMOIZED = ("_outbound_current", "_outbound_inventory", "_autoproxy_state", "_timer_next_run", "svc_state", "_wl", "_inbound_runtime_rows")
+MEMOIZED = ("_outbound_current", "_outbound_inventory", "_autoproxy_state", "_timer_next_run", "svc_state", "_wl", "_inbound_runtime_rows", "doctor_report", "doctor_last")
 # proxy_ctl as the CLI has it, before the patching below: its own tests put these back.
 CLI_FUNCTIONS = {name: getattr(ctl, name) for name in ("die", *MEMOIZED)}
 
@@ -42,10 +42,10 @@ _memo = {}  # (reader, args) -> result, cleared at the start of every load
 
 
 def _per_load(fn):
-    def wrapped(*args):
-        key = (fn, args)
+    def wrapped(*args, **kwargs):
+        key = (fn, args, tuple(sorted(kwargs.items())))
         if key not in _memo:
-            _memo[key] = fn(*args)
+            _memo[key] = fn(*args, **kwargs)
         return _memo[key]
 
     return wrapped
@@ -70,9 +70,10 @@ class Field:
     choices: Callable = None  # selected row or None -> {value: description}: offered while typing; anything else still goes
     fixed: bool = False  # the choices are the only values: picked from a list
     items: bool = False  # a list, each value a box of its own; its value is a list of strings
-    current: Callable = None  # items: selected row -> what it holds now. The form edits that, and runs only a change
+    current: Callable = None  # selected row -> current value; prefilled and runs only a change
     number: bool = False
     advanced: bool = False  # folded away under "More options"
+    secret: bool = False  # typed masked, never remembered; a declared tab may only put it on stdin
 
 
 @dataclass
@@ -111,6 +112,7 @@ class Tab:
     actions: list = field(default_factory=list)
     tree: bool = False  # rows carry "ancestors" (row keys) and "group": the order means something, so no sorting
     selector: Selector = None
+    declared: bool = False  # from a tab file: its own commands, never read as root
 
 
 def ROW(_):
@@ -149,19 +151,25 @@ def items(value):
 
 
 def form_values(action, values):
-    """Every field's value: text stripped, a list field's a list; what was left out is empty."""
+    """Every field's value: text stripped (a secret as typed), a list field's a list; what was left out is empty."""
     values = values or {}
-    return {f.name: items(values.get(f.name)) if f.items else str(values.get(f.name) or "").strip() for f in action.fields}
+    return {
+        f.name: items(values.get(f.name)) if f.items else str(values.get(f.name) or "") if f.secret else str(values.get(f.name) or "").strip()
+        for f in action.fields
+    }
 
 
 def form_current(action, row=None):
-    """{field: what the row holds now} for the fields that edit it, read once when a form opens."""
-    return {f.name: items(_safe(f.current, row, fallback=None)) for f in action.fields if f.current}
+    """{field: what the row holds now}, normalized like submitted values."""
+    current = {f.name: _safe(f.current, row, fallback=None) for f in action.fields if f.current}
+    return {k: v for k, v in form_values(action, current).items() if k in current}
 
 
 def form_start(action, row=None, remembered=None):
     """What a form opens with: what is there now where it edits that, else what was last run from it."""
-    return {**{k: v for k, v in (remembered or {}).items() if k not in {f.name for f in action.fields if f.current}}, **form_current(action, row)}
+    secret = {f.name for f in action.fields if f.secret}
+    kept = {k: v for k, v in (remembered or {}).items() if k not in secret and k not in {f.name for f in action.fields if f.current}}
+    return {**kept, **form_current(action, row)}
 
 
 def form_problems(action, values, row=None, choices=None, current=None):
@@ -184,7 +192,7 @@ def form_problems(action, values, row=None, choices=None, current=None):
     edits = [f for f in action.fields if f.current]
     if edits:
         current = form_current(action, row) if current is None else current
-        if all(values[f.name] == current.get(f.name, []) for f in edits):
+        if all(values[f.name] == current.get(f.name, [] if f.items else "") for f in edits):
             yield edits[0].name, "Nothing changed yet"
 
 
@@ -252,7 +260,7 @@ def _listeners(_):
 def _rule_matches(row):
     """What the selected runtime rule matches now, as `rules add` spells each."""
     rule = next((r for r in ctl._runtime_rules() if r["name"] == row["name"]), None)
-    return [f"{ctl.RULE_MATCH_SPELLING[kind]}{v}" for kind in ctl.RULE_MATCH_KINDS for v in rule.get(kind) or []] if rule else []
+    return list(ctl._rule_words(rule)) if rule else []
 
 
 def _group_listed(row):
@@ -296,8 +304,11 @@ def can_elevate():
     return ctl.privileged() and not is_root()
 
 
-def needs_root(out, status):
-    """A failed run that root could do: the front ends offer to retry it elevated."""
+def needs_root(out, status, argv=None):
+    """A failed run that root could do: the front ends offer to retry it elevated. Never a
+    declared command: those elevate themselves, if at all."""
+    if argv is not None and is_command(argv):
+        return False
     return bool(status) and status > 0 and can_elevate() and any(ROOT_HINT.search(line) for line in out)
 
 
@@ -412,7 +423,7 @@ def route_mode_options():
 
 
 def routing_rows(_):
-    return ctl._routing_rows()
+    return ctl._routing_rows(limit=None)
 
 
 def routing_summary():
@@ -693,6 +704,47 @@ def app_rows(_):
     ]
 
 
+def probe_rows(_):
+    rows = []
+    for policy in ctl._probe_policies():
+        results = policy.get("last") or {}
+        passed = sum(r.get("ok") is True for r in results.values())
+        status = f"{passed}/{len(results)} passed" if results else "not tested"
+        rows.append({**policy, "key": f"{policy['scope']}:{policy['name']}",
+                     "target": policy["name"], "selected": policy.get("selected") or "-", "status": status})
+    return rows
+
+
+def _probe_set_argv(scope, name, values):
+    return ["probes", "set", scope, name, "--method", values["method"], "--url", values["url"],
+            "--candidates", ",".join(values["candidates"]), "--domains", ",".join(values["domains"])]
+
+
+def _probe_fields(current=None):
+    fields = [
+        Field("method", "Method", "HTTPS response or a public YouTube media sample", fixed=True, choices=_listed(("https", "youtube"))),
+        Field("url", "Test URL", "https://…; YouTube: a public video, without cookies"),
+        Field("candidates", "Candidates", "empty: all eligible outbounds, in their configured order", optional=True, items=True,
+              choices=lambda _: ctl._outbound_choices()),
+        Field("domains", "Site domains", "empty: site defaults; unused for rule/app policies", optional=True, items=True),
+    ]
+    return [replace(f, current=lambda r, name=f.name: current(r).get(name)) for f in fields] if current else fields
+
+
+def _probe_context(scope, row):
+    name = row["profile"] if scope == "app" else row["name"]
+    return next((p for p in ctl._probe_policies() if p["scope"] == scope and p["name"] == name), {})
+
+
+def _probe_context_action(scope):
+    return Action(
+        "p", "configure its probe policy…",
+        lambda r, v, _: _probe_set_argv(scope, r["profile"] if scope == "app" else r["name"], v),
+        when=ROW if scope == "app" else _runtime_rule,
+        fields=_probe_fields(lambda r: _probe_context(scope, r)),
+    )
+
+
 def _via_run_argv(v):
     return ["apps", "run", "--via", v["outbound"], "--", *shlex.split(v["command"])]
 
@@ -881,6 +933,39 @@ def _zapret_toggle(row, _, states):
     return ["zapret", "off" if states.get("proxy-suite-zapret") in UP_STATES else "on"]
 
 
+_DOCTOR_RESULT_ICONS = {"ok": "●", "warn": "◐", "bad": "✗", "skip": "○"}
+
+
+def _doctor_rows(_states):
+    report = ctl.doctor_report(quick=True)
+    return [
+        {
+            "key": check["name"],
+            "check": check["name"],
+            "result": f"{_DOCTOR_RESULT_ICONS.get(check['status'], '?')} {check['status']}",
+            "detail": check["detail"],
+        }
+        for check in report["checks"]
+    ]
+
+
+def _doctor_summary():
+    report = ctl.doctor_report(quick=True)
+    summary = f"verdict: {report['verdict']}"
+    last = ctl.doctor_last()
+    if last:
+        ago = max(int(time.time() - last[0]), 0)
+        when = f"{ago // 60}m{ago % 60:02d}s ago" if ago >= 60 else f"{ago}s ago"
+        summary += f" — auto-check {when}: {last[1]}"
+        if last[2]:
+            summary += f" ({last[2][-1]})"
+    if report["fixes"]:
+        summary += f" — {'; '.join(report['fixes'])}"
+    elif any(c["name"] == "pin" and c["status"] == "bad" for c in report["checks"]):
+        summary += " — press f to re-pin a healthy outbound"
+    return summary
+
+
 TABS = [
     Tab(
         "services",
@@ -941,6 +1026,19 @@ TABS = [
                 mode="pause",
                 tty=True,
             ),
+        ],
+    ),
+    Tab(
+        "doctor",
+        "Doctor",
+        _socks,
+        [("check", "Check"), ("result", "Result"), ("detail", "Detail")],
+        _doctor_rows,
+        summary=_doctor_summary,
+        actions=[
+            Action("f", "fix: re-pin a healthy outbound", lambda r, *_: ["doctor", "--fix"], mode="dialog", confirm=True),
+            Action("F", "full report in a terminal", lambda r, *_: ["doctor"], mode="suspend"),
+            Action("n", "probe every entrypoint's TLS", lambda r, *_: ["proxy", "outbounds", "test", "--tls"], mode="dialog"),
         ],
     ),
     Tab(
@@ -1007,14 +1105,14 @@ TABS = [
                 "send it elsewhere…",
                 lambda r, v, _: ["proxy", "rules", "target", r["name"], v["target"]],
                 when=_runtime_rule,
-                fields=[Field("target", "Target", "proxy, direct, block or an outbound", choices=_targets)],
+                fields=[Field("target", "Target", "proxy, direct, block or an outbound", choices=_targets, current=lambda r: r["target"])],
             ),
             Action(
                 "y",
                 "set its priority…",
                 lambda r, v, _: ["proxy", "rules", "priority", r["name"], v["priority"]],
                 when=_runtime_rule,
-                fields=[Field("priority", "Priority", "lower goes first; the configuration's sections are at 100 to 500", number=True)],
+                fields=[Field("priority", "Priority", "lower goes first; the configuration's sections are at 100 to 500", number=True, current=lambda r: str(r["priority"]))],
             ),
             Action("plus", "move it up", lambda r, *_: ["proxy", "rules", "priority", r["name"], "up"], when=_runtime_rule),
             Action("minus", "move it down", lambda r, *_: ["proxy", "rules", "priority", r["name"], "down"], when=_runtime_rule),
@@ -1023,6 +1121,31 @@ TABS = [
             Action("d", "remove it", lambda r, *_: ["proxy", "rules", "rm", r["name"]], when=_runtime_rule, confirm=True),
             Action("i", "rule sets and when each was fetched", lambda r, *_: ["proxy", "rulesets", "list"], mode="dialog", offered=_rule_sets),
             Action("u", "fetch the rule sets now", lambda r, *_: ["proxy", "rulesets", "update"], mode="dialog", offered=_rule_sets),
+            _probe_context_action("rule"),
+        ],
+    ),
+    Tab(
+        "probes",
+        "Probes",
+        _socks,
+        [("method", "Method"), ("scope", "Scope"), ("target", "Target"), ("selected", "Selected"), ("status", "Last test")],
+        probe_rows,
+        summary=lambda: "Cached results only. Test leaves routes unchanged; select keeps a passing exit and switches only on success. App changes apply on the next managed launch.",
+        actions=[
+            Action("n", "configure a probe policy…", lambda r, v, _: _probe_set_argv(v["scope"], v["name"], v), fields=[
+                Field("scope", "Scope", "site, runtime rule or managed app", fixed=True, choices=_listed(("site", "rule", "app"))),
+                Field("name", "Target", "site hostname, runtime rule name or app profile"),
+                *_probe_fields(),
+            ]),
+            Action("e", "edit its probe policy…", lambda r, v, _: _probe_set_argv(r["scope"], r["name"], v),
+                   when=ROW, fields=_probe_fields(lambda r: r)),
+            Action("t", "test without selecting…", lambda r, v, _: ["probes", "test", r["scope"], r["name"], *([v["candidate"]] if v["candidate"] else [])],
+                   when=ROW, fields=[Field("candidate", "Candidate", "empty: test every eligible candidate", optional=True, choices=lambda _: ctl._outbound_choices())], mode="dialog"),
+            Action("s", "select a passing exit (sticky)…", lambda r, v, _: ["probes", "select", r["scope"], r["name"], *([v["candidate"]] if v["candidate"] else [])],
+                   when=ROW, fields=[Field("candidate", "Candidate", "empty: keep the current exit if it passes, else try eligible exits", optional=True, choices=lambda _: ctl._outbound_choices())], mode="dialog"),
+            Action("u", "refresh its sticky selection", lambda r, *_: ["probes", "refresh", r["scope"], r["name"]], when=ROW, mode="dialog"),
+            Action("R", "refresh all saved policies", lambda r, *_: ["probes", "refresh"], mode="dialog"),
+            Action("d", "remove its probe policy", lambda r, *_: ["probes", "rm", r["scope"], r["name"]], when=ROW, confirm=True),
         ],
     ),
     Tab(
@@ -1042,8 +1165,18 @@ TABS = [
                 when=lambda r: r["mark"] != "★" and not r["disabled"] and r["tag"] != "block",
             ),
             Action("p", "unpin it", lambda r, *_: ["proxy", "unpin", *_in_group(r)], when=lambda r: r["mark"] == "★"),
+            Action(
+                "ctrl+r",
+                "re-test & re-pin the fastest",
+                lambda r, *_: ["proxy", "groups", "repin", r["parent"] or r["tag"], *(["--force"] if r.get("group") and r.get("mark") == "★" else [])],
+                when=lambda r: r["group"] or bool(r.get("parent")),
+                confirm=lambda r: r.get("group") and r.get("mark") == "★",
+                mode="dialog",
+            ),
             Action("t", "test it", lambda r, *_: ["proxy", "outbounds", "test", r["tag"]], when=_exit, mode="dialog"),
             Action("ctrl+t", "test its download speed", lambda r, *_: ["proxy", "outbounds", "test", r["tag"], "--download"], when=_exit, mode="dialog"),
+            Action("Y", "test its TLS (sees DPI blocks)", lambda r, *_: ["proxy", "outbounds", "test", r["tag"], "--tls"], when=_exit, mode="dialog"),
+            Action("ctrl+y", "test TLS of all entrypoints", lambda r, *_: ["proxy", "outbounds", "test", "--tls"], mode="dialog"),
             Action(
                 "P",
                 "probe a domain through it…",
@@ -1053,6 +1186,7 @@ TABS = [
                 mode="dialog",
             ),
             Action("T", "test all", lambda r, *_: ["proxy", "outbounds", "test"], mode="dialog"),
+            Action("R", "rank and pin the fastest", lambda r, *_: ["proxy", "outbounds", "rank", "--select"], mode="dialog"),
             Action(
                 "n",
                 "add an outbound…",
@@ -1419,9 +1553,234 @@ TABS = [
                 mode="pause",
                 offered=_via_offered,
             ),
+            _probe_context_action("app"),
         ],
     ),
 ]
+
+
+# --- declared tabs -------------------------------------------------------------
+# Tabs that are data, not code: one JSON file each, in <dir>/tabs/*.json. Their rows, summary
+# and actions are argv lists the user's own tools take; none goes through proxy-ctl.
+
+
+class Command(list):
+    """A declared action's argv: run as it is, not as proxy-ctl's arguments. secret: its stdin
+    carries a secret field, so nothing shows what it is."""
+
+    secret = False
+
+
+def is_command(argv):
+    return isinstance(argv, Command)
+
+
+def command_line(argv):
+    """What is executed for argv: a declared command as it is, anything else through proxy-ctl."""
+    return list(argv) if is_command(argv) else [CTL, *argv]
+
+
+PLACEHOLDER = re.compile(r"\{(row|field)\.([A-Za-z0-9_-]+)\}")
+TAB_ID = re.compile(r"[a-z][a-z0-9_-]*")  # a widget id: no leading digit
+DECLARED_TIMEOUT = 15
+MODES = ("run", "dialog", "suspend", "pause", "copy")
+
+
+def tui_dirs():
+    """Where tab files are read, later ones overriding earlier ones by id: the configuration's
+    (TUI_DIR, written by services.proxy-suite.tui), then the user's own."""
+    if os.environ.get("PROXY_TUI_DIRS") is not None:
+        return [d for d in os.environ["PROXY_TUI_DIRS"].split(":") if d]
+    config = os.environ.get("XDG_CONFIG_HOME") or os.path.expanduser("~/.config")
+    return [d for d in (ctl.env("TUI_DIR"), os.path.join(config, "proxy-suite", "tui")) if d]
+
+
+def _fill(template, row, values):
+    """template with {row.x} and {field.y} filled in: text, so a value is never more than its own part of one argument."""
+
+    def one(m):
+        value = (row or {}).get(m.group(2)) if m.group(1) == "row" else values.get(m.group(2))
+        return " ".join(value) if isinstance(value, list) else "" if value is None else str(value)
+
+    return PLACEHOLDER.sub(one, template)
+
+
+def _fill_argv(argv, row, values, fields):
+    out = []
+    for arg in argv:
+        m = PLACEHOLDER.fullmatch(arg)
+        # A list field alone in an argument: one argument per value, as a repeatable flag takes them.
+        if m and m.group(1) == "field" and m.group(2) in fields and fields[m.group(2)].items:
+            out += values.get(m.group(2)) or []
+        else:
+            out.append(_fill(arg, row, values))
+    return out
+
+
+def _run_json(argv, what):
+    try:
+        p = subprocess.run(argv, capture_output=True, text=True, stdin=subprocess.DEVNULL, timeout=DECLARED_TIMEOUT)
+    except (OSError, subprocess.TimeoutExpired) as e:
+        raise RuntimeError(f"cannot run {shlex.join(argv)}: {e}") from None
+    if p.returncode:
+        raise RuntimeError((p.stderr.strip().splitlines() or [f"{shlex.join(argv)}: exit status {p.returncode}"])[-1])
+    if what == "summary":
+        return p.stdout.strip()
+    try:
+        rows = json.loads(p.stdout)
+    except ValueError as e:
+        raise RuntimeError(f"{shlex.join(argv)}: not JSON: {e}") from None
+    if not isinstance(rows, list) or not all(isinstance(r, dict) for r in rows):
+        raise RuntimeError(f"{shlex.join(argv)}: not a JSON list of objects")
+    return [{**r, "key": str(r.get("key", i))} for i, r in enumerate(rows)]
+
+
+def _strings(value, what):
+    if not isinstance(value, list) or not value or not all(isinstance(v, str) for v in value):
+        raise ValueError(f"{what} is a non-empty list of strings")
+    return value
+
+
+def _declared_field(spec):
+    if not isinstance(spec, dict) or not isinstance(spec.get("name"), str):
+        raise ValueError("a field needs a name")
+    choices = spec.get("choices")
+    return Field(
+        spec["name"],
+        str(spec.get("label") or spec["name"]),
+        str(spec.get("hint") or ""),
+        optional=bool(spec.get("optional")),
+        choices=_listed([str(c) for c in choices]) if choices else None,
+        fixed=bool(choices) and bool(spec.get("fixed")),
+        items=bool(spec.get("items")),
+        number=bool(spec.get("number")),
+        advanced=bool(spec.get("advanced")),
+        secret=bool(spec.get("secret")),
+    )
+
+
+def _declared_action(spec):
+    if not isinstance(spec, dict) or not isinstance(spec.get("key"), str):
+        raise ValueError("an action needs a key")
+    label = str(spec.get("label") or spec["key"])
+    argv = _strings(spec.get("argv"), f"action {label}: argv")
+    fields = [_declared_field(f) for f in spec.get("fields") or []]
+    by_name = {f.name: f for f in fields}
+    secrets = {f.name for f in fields if f.secret}
+    for arg in argv:
+        for kind, name in PLACEHOLDER.findall(arg):
+            if kind == "field" and name in secrets:
+                raise ValueError(f"action {label}: secret field {name} in argv; secrets go on stdin")
+    stdin = spec.get("stdin")
+    if stdin is not None and not isinstance(stdin, str):
+        raise ValueError(f"action {label}: stdin is text")
+    mode = spec.get("mode", "run")
+    if mode not in MODES:
+        raise ValueError(f"action {label}: mode is one of {', '.join(MODES)}")
+    if stdin is not None and mode in ("suspend", "pause"):
+        raise ValueError(f"action {label}: a {mode} action reads the terminal, not stdin")
+    secret_stdin = stdin is not None and any(f"{{field.{n}}}" in stdin for n in secrets)
+
+    def run(row, values, _states):
+        command = Command(_fill_argv(argv, row, values, by_name))
+        command.secret = secret_stdin
+        return command
+
+    when = spec.get("when")
+    if when is not None and not isinstance(when, dict):
+        raise ValueError(f"action {label}: when is an object of row fields")
+
+    def matches(row, when=when):
+        return all(str(row.get(k)) in (map(str, v) if isinstance(v, list) else [str(v)]) for k, v in when.items())
+
+    return Action(
+        spec["key"],
+        label,
+        run,
+        when=matches if when is not None else (ROW if spec.get("row") else None),
+        fields=fields,
+        confirm=bool(spec.get("confirm")),
+        mode=mode,
+        tty=bool(spec.get("tty")) or mode in ("suspend", "pause"),
+        stdin=(lambda row, values: _fill(stdin, row, values)) if stdin is not None else None,
+    )
+
+
+def declared_tab(spec):
+    """A Tab from a tab file's JSON. ValueError: it is not one, and why."""
+    if not isinstance(spec, dict):
+        raise ValueError("a tab file holds one JSON object")
+    tab_id = spec.get("id")
+    if not isinstance(tab_id, str) or not TAB_ID.fullmatch(tab_id):
+        raise ValueError("id is a lowercase letter, then letters, digits, - and _")
+    columns = spec.get("columns")
+    if not isinstance(columns, list) or not columns or not all(isinstance(c, list) and len(c) == 2 and all(isinstance(x, str) for x in c) for c in columns):
+        raise ValueError("columns is a list of [row field, heading]")
+    rows = _strings(spec.get("rows"), "rows")
+    summary = _strings(spec["summary"], "summary") if spec.get("summary") is not None else None
+    actions = [_declared_action(a) for a in spec.get("actions") or []]
+    return Tab(
+        tab_id,
+        str(spec.get("title") or tab_id),
+        lambda _: True,
+        [tuple(c) for c in columns],
+        lambda _: _run_json(rows, "rows"),
+        summary=(lambda: _run_json(summary, "summary")) if summary else None,
+        actions=actions,
+        declared=True,
+    )
+
+
+def _broken_tab(tab_id, why):
+    def rows(_):
+        raise RuntimeError(why)
+
+    return Tab(tab_id, tab_id, lambda _: True, [("key", "")], rows, declared=True)
+
+
+def read_declared(dirs):
+    """(tabs by id with their order, ids to hide) from dirs: a later file replaces an earlier one
+    with the same id; a file that is no tab becomes one that says why."""
+    tabs, hidden = {}, set()
+    for d in dirs:
+        try:
+            with open(os.path.join(d, "settings.json")) as f:
+                settings = json.load(f)
+            hidden |= {str(t) for t in settings.get("hide") or []}
+        except FileNotFoundError:
+            pass
+        except (OSError, ValueError, AttributeError) as e:
+            tabs["settings"] = (_broken_tab("settings", f"{d}/settings.json: {e}"), 0)
+        try:
+            names = sorted(n for n in os.listdir(os.path.join(d, "tabs")) if n.endswith(".json"))
+        except OSError:
+            continue
+        for name in names:
+            path, stem = os.path.join(d, "tabs", name), name.removesuffix(".json")
+            try:
+                with open(path) as f:
+                    spec = json.load(f)
+                tab = declared_tab(spec)
+                order = spec.get("order", 1000)
+                if not isinstance(order, int):
+                    raise ValueError("order is a number")
+            except (OSError, ValueError) as e:
+                tab, order = _broken_tab(stem if TAB_ID.fullmatch(stem) else "broken", f"{path}: {e}"), 1000
+            tabs[tab.id] = (tab, order)
+    return tabs, hidden
+
+
+def arrange(builtin, dirs):
+    """The tab bar: the built-in tabs at 0, 10, 20…, the declared ones at their order, minus the hidden.
+    A declared tab with a built-in's id replaces it."""
+    declared, hidden = read_declared(dirs)
+    placed = [declared.pop(t.id, (t, i * 10)) for i, t in enumerate(builtin)] + list(declared.values())
+    # sorted is stable: equal orders keep built-ins first, then files in the order read.
+    return [tab for tab, _ in sorted(placed, key=lambda p: p[1]) if tab.id not in hidden]
+
+
+BUILTIN_TABS = TABS
+TABS = arrange(BUILTIN_TABS, tui_dirs())
 
 WHERE = Action("w", "How is a domain routed", lambda r, v, _: ["where", v["domain"]], fields=[DOMAIN], mode="dialog")
 
@@ -1635,6 +1994,11 @@ def redact(text):
 def shown(argv, via=None, stdin=None):
     """The command line a toast, a dialog title or a notification shows for argv; with stdin,
     what goes on it too, so a confirmation shows what it would add."""
+    if is_command(argv):
+        line = shlex.join(argv)
+        if stdin is not None:
+            line += " < <secret>" if argv.secret else f" < {shlex.quote(stdin)}"
+        return redact(line)
     line = f"{via + ' ' if via else ''}proxy-ctl {shlex.join(argv)}"
     if stdin is not None:
         if stdin.startswith("{"):
@@ -1691,9 +2055,9 @@ def popen(argv, root=None, stdin=None):
     root: "pkexec" to run it as root, asking through the desktop's polkit agent.
     stdin: text for it to read (argv then says "-"), kept out of argv, ps and sudo's log."""
     p = subprocess.Popen(
-        elevated(argv, root) if root else [CTL, *argv], stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
+        elevated(argv, root) if root and not is_command(argv) else command_line(argv), stdout=subprocess.PIPE, stderr=subprocess.STDOUT,
         stdin=subprocess.DEVNULL if stdin is None else subprocess.PIPE,
-        text=True, errors="replace", start_new_session=True, env=app_env() if argv[:1] in (["apps"], ["wrap"]) else None,
+        text=True, errors="replace", start_new_session=True, env=app_env() if is_command(argv) or argv[:1] in (["apps"], ["wrap"]) else None,
     )
     feed(p, stdin)
     return p

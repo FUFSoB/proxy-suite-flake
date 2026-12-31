@@ -209,6 +209,53 @@ class TuiTest(unittest.TestCase):
 
         asyncio.run(run())
 
+    def test_declared_tab(self):
+        """A tab file's tab: its rows, its action's form with a masked secret, and the command it runs."""
+        spec = {
+            "id": "vpn", "title": "VPN", "order": 5, "columns": [["name", "Name"], ["state", "State"]],
+            "rows": ["printf", '[{"key":"corp","name":"corp","state":"down"}]'],
+            "actions": [{"key": "u", "label": "Connect", "when": {"state": "down"}, "argv": ["corp-vpn", "up", "--stdin"],
+                         "fields": [{"name": "otp", "label": "2FA code", "secret": True}], "stdin": "{field.otp}\n"}],
+        }
+        tab = model.declared_tab(spec)
+        tabs = [model.TABS[0], tab, *model.TABS[1:]]
+
+        async def run():
+            with mock.patch.object(tui, "TABS", tabs), mock.patch.object(model, "TABS", tabs):
+                app = tui.ProxyTui()
+                async with app.run_test(size=(100, 30)) as pilot:
+                    await self.settle(app, pilot)
+                    app.main.query_one("#tabs", tui.TabbedContent).active = "vpn"
+                    await self.settle(app, pilot)
+                    self.assertEqual([k.value for k in app.table("vpn").rows], ["corp"])
+                    app.focus_table()
+                    await pilot.press("u")
+                    await pilot.pause()
+                    self.assertIsInstance(app.screen, tui.Form)
+                    box = app.screen.query_one("#field-otp")
+                    self.assertTrue(box.password)
+                    box.value = "123456"
+                    await pilot.press("ctrl+s")
+                    await pilot.pause()
+                    argv, stdin = self.ran.pop()
+                    self.assertEqual((list(argv), stdin), (["corp-vpn", "up", "--stdin"], "123456\n"))
+                    self.assertTrue(model.is_command(argv))
+                    # Not kept for the form's next opening.
+                    self.assertEqual(app.typed["Connect"], {})
+
+        asyncio.run(run())
+
+    def test_routing_search_and_round_trip(self):
+        domains = [f"entry{i}.example" for i in range(8)] + ["as123", "192.0.2.1"]
+        rule = {"name": "bank", "domains": domains, "target": "direct", "priority": 0, "disabled": False}
+        tab = next(t for t in model.TABS if t.id == "routing")
+        with mock.patch.object(ctl, "_runtime_rules", return_value=[rule]):
+            rows = model.routing_rows({})
+            self.assertEqual(model.filter_rows(rows, tab.columns, "matches:entry7"), rows)
+            self.assertEqual([ctl._rule_match(w) for w in model._rule_matches(rule)], [("domains", d) for d in domains])
+            priority = next(a for a in tab.actions if a.key == "y")
+            self.assertEqual(model.form_start(priority, rows[0], {"priority": "77"}), {"priority": "0"})
+
     def test_ui(self):
         # Not IsolatedAsyncioTestCase: its asyncio debug mode makes Textual crawl.
         asyncio.run(self.ui())
@@ -245,7 +292,7 @@ class TuiTest(unittest.TestCase):
             self.units = {"proxy-suite-socks": "active", **self.units}
             app.action_reload()
             await self.settle(app, pilot)
-            self.assertEqual(app.shown, ["services", "routing", "outbounds", "subs", "zapret"])
+            self.assertEqual(app.shown, ["services", "doctor", "routing", "probes", "outbounds", "subs", "zapret"])
 
             # Stopping socks asks first: it takes tun and tproxy down too.
             await pilot.press("up", "space")
@@ -279,7 +326,7 @@ class TuiTest(unittest.TestCase):
             app.table().move_cursor(row=list(app.rows["services"]).index("proxy-suite-tun"))
 
             # Right arrow moves to AmneziaWG, there with a profile, and its table has focus.
-            await pilot.press("right")
+            await pilot.press("right", "right")
             await self.settle(app, pilot)
             self.assertEqual((app.active_tab(), app.focused.id), ("awg", "awg-table"))
             await pilot.press("space")
@@ -325,44 +372,65 @@ class TuiTest(unittest.TestCase):
             self.assertIsInstance(app.screen, tui.Form)
             self.assertEqual(app.focused.id, "field-target")
             self.assertIn("✗ Target is needed; Matches is needed", str(app.screen.query_one(".preview").content))
-            await pilot.press("tab", "enter")
+            await pilot.press("tab", "ctrl+s")
             await pilot.pause()
             self.assertIsInstance(app.screen, tui.Form)
             self.assertEqual((app.focused.id, self.ran), ("field-target", []))
-            # → takes the suggestion. Matches are a list: enter adds what is typed, a value a line,
-            # and what is typed but not added yet counts too. A priority takes digits only;
-            # the preview is the command.
-            await pilot.press(*"dir", "right", "tab", *"a.test b.test", "enter", *"c.test")
+            await pilot.press(*"dir", "right", "tab")
+            self.assertEqual(app.focused.id, "field-matches")
+            editor = app.screen.query_one("#field-matches", tui.TextArea)
+            self.assertEqual(editor.text, "")
+            app.post_message(events.Paste("a.test, b.test\r\nc.test a.test"))
             await pilot.pause()
-            listed = app.screen.query_one("#field-matches .item-list")
-            self.assertEqual([str(listed.get_option_at_index(i).prompt).strip() for i in range(listed.option_count)], ["a.test", "b.test"])
-            # Down into the list, enter takes b.test out; tab on to the name, then the priority.
-            await pilot.press("tab", "down", "enter", "tab", "tab", *"x1x0")
+            self.assertEqual(app.screen.read()["matches"], ["a.test", "b.test", "c.test"])
+            await pilot.press("enter")
+            self.assertEqual(editor.document.line_count, 3)
+            self.assertEqual(self.ran, [])
+            editor.text = "a.test\nc.test"
+            await pilot.press("tab", "tab", *"x1x0")
             await pilot.pause()
-            self.assertEqual(app.screen.query_one("#field-matches").value, ["a.test", "c.test"])
+            self.assertEqual(app.screen.read()["matches"], ["a.test", "c.test"])
             self.assertEqual(app.screen.query_one("#field-priority").value, "10")
             self.assertIn("proxy-ctl proxy rules add direct a.test c.test --priority 10", str(app.screen.query_one(".preview").content))
             await pilot.press("enter")
             await pilot.pause()
             self.assertEqual(self.ran.pop(), ["proxy", "rules", "add", "direct", "a.test", "c.test", "--priority", "10"])
-            # One action edits a rule's matches: it opens with what the rule has, marks what
-            # changes, and runs nothing until something does.
+            await pilot.press("n")
+            self.assertEqual(app.screen.read()["matches"], [])
+            await pilot.press("escape", "t")
+            self.assertEqual(app.screen.read()["target"], "direct")
+            await pilot.press("escape")
+            # Editing starts from the selected rule; clearing needs confirmation.
             await pilot.press("a")
             await pilot.pause()
             self.assertIsInstance(app.screen, tui.Form)
             await pilot.press("ctrl+s")
             await pilot.pause()
             self.assertIn("Nothing changed yet", str(app.screen.query_one(".preview").content))
-            await pilot.press(*"d.test", "enter", "tab", "enter")
-            await pilot.pause()
-            listed = app.screen.query_one("#field-matches .item-list")
-            self.assertEqual([str(listed.get_option_at_index(i).prompt) for i in range(listed.option_count)], ["− bank.example", "+ d.test"])
+            editor = app.screen.query_one(tui.TextArea)
+            self.assertEqual(editor.text, "bank.example")
+            editor.text = ""
+            await pilot.press("ctrl+s")
+            self.assertIsInstance(app.screen, tui.Confirm)
+            await pilot.press("escape")
+            self.assertEqual(self.ran, [])
+            editor.text = "d.test\nbad!"
+            await pilot.press("ctrl+s")
+            self.assertEqual(self.ran, [])
+            self.assertIn("Match 2: Not a domain", str(app.screen.query_one(".preview").content))
+            self.assertEqual(editor.text, "d.test\nbad!")
+            editor.text = "d.test\nregexp:foo bar{1,3}"
             await pilot.press("ctrl+s")
             await pilot.pause()
-            self.assertEqual(self.ran.pop(), ["proxy", "rules", "matches", "bank", "set", "d.test"])
+            self.assertEqual(self.ran.pop(), ["proxy", "rules", "matches", "bank", "set", "d.test", "regexp:foo bar{1,3}"])
+            await pilot.press("a")
+            app.screen.query_one(tui.TextArea).text = ""
+            await pilot.press("ctrl+s", "y")
+            await pilot.pause()
+            self.assertEqual(self.ran.pop(), ["proxy", "rules", "matches", "bank", "set"])
 
             # Outbounds: letter shortcuts; p pins, and on the pinned row unpins; nothing removes a declared one.
-            await pilot.press("right")
+            await pilot.press(str(app.shown.index("outbounds") + 1))
             await self.settle(app, pilot)
             # One load asks the backend what it dials once, however many readers need it.
             self.current.reset_mock()
@@ -374,6 +442,20 @@ class TuiTest(unittest.TestCase):
             self.assertNotIn("d", app.screen.active_bindings)
             await pilot.press("p", "t", "d")
             self.assertEqual(self.ran, [["proxy", "pin", "a"], ["proxy", "outbounds", "test", "a"]])
+            # Feed real CLI output through the completion and refresh path.
+            with mock.patch.multiple(
+                ctl, read_json=lambda path: {"outbounds": {"a": "A", "b": "B"}},
+                _test_ping=lambda endpoint: "7 ms", _test_delay=lambda tag, url: "123 ms" if tag == "A" else "timeout",
+            ), contextlib.redirect_stdout(io.StringIO()) as output:
+                ctl.cmd_outbounds_test()
+            app.finish("test all", ["proxy", "outbounds", "test"], None, False, output.getvalue().splitlines(), 0)
+            await self.settle(app, pilot)
+            self.assertEqual(str(app.table().get_cell("a", "latency")), "123 ms")
+            self.assertEqual(str(app.table().get_cell("b", "latency")), "timeout")
+            app.finish("test a", self.ran[-1], None, False, ["  TAG         PING", "  a           9 ms  1/1"], 0)
+            await self.settle(app, pilot)
+            self.assertEqual(str(app.table().get_cell("a", "latency")), "ping 9 ms")
+            self.assertEqual(str(app.table().get_cell("b", "latency")), "timeout")
             await pilot.press("down", "p", "d")
             self.assertEqual(self.ran.pop(), ["proxy", "unpin"])
             self.ran.clear()
@@ -406,7 +488,7 @@ class TuiTest(unittest.TestCase):
             self.assertEqual(self.ran.pop(), ["proxy", "groups", "add", "auto", "a", "--strategy", "urltest"])
 
             # An empty tab says how to fill it.
-            await pilot.press("5")
+            await pilot.press(str(app.shown.index("subs") + 1))
             await self.settle(app, pilot)
             self.assertIn("Nothing here yet.   n: add a subscription", str(app.main.query_one("#subs-summary").content))
 
@@ -423,7 +505,7 @@ class TuiTest(unittest.TestCase):
             # Brackets in a summary are text, not markup.
             self.env["ZAPRET_CUTOFF_ENABLED"] = "1"
             self.capture = "Probed:  [b] from [/x]\nCutoff:  none on this line\n"
-            await pilot.press("6")
+            await pilot.press(str(app.shown.index("zapret") + 1))
             await self.settle(app, pilot)
             self.assertIn("[/x]", str(app.main.query_one("#zapret-summary").content))
             await self.settle(app, pilot)
@@ -476,7 +558,7 @@ class TuiTest(unittest.TestCase):
             self.env["INBOUNDS_ENABLED"] = "1"
             app.action_reload()
             await self.settle(app, pilot)
-            await pilot.press("7")
+            await pilot.press(str(app.shown.index("inbounds") + 1))
             await self.settle(app, pilot)
             await pilot.press("c")
             self.assertEqual(self.ran.pop(), ["inbounds", "link", "vless", "alice"])

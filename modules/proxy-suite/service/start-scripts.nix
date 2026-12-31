@@ -194,6 +194,7 @@ let
       enableZapretDirect ? false,
       enableZapretProxy ? false,
       excludeServiceUserFromTun ? false,
+      enableGuestTproxy ? false,
     }:
     pkgs.writeShellScript "proxy-suite-core" ''
       set -euo pipefail
@@ -374,6 +375,11 @@ let
           # Tags and a loopback port only.
           chmod 644 "$RUNTIME_DIR/outbound-test.json"
         ''}
+
+        # proxy-ctl's pre-activation health gate reads this: its default on/off.
+        printf '%s' ${lib.escapeShellArg (builtins.toJSON { enable = proxyCfg.preActivationCheck; dnsOwner = if globalTproxy.externalHostDns then "external" else "backend"; })} \
+          > "$RUNTIME_DIR/pre-activation.json"
+        chmod 644 "$RUNTIME_DIR/pre-activation.json"
       ''}
 
       ${lib.optionalString enableZapretCutoff ''
@@ -513,6 +519,16 @@ let
         "''${MITM_ARGS[@]}" \
         -f "$BACKEND_JQ_FILTER" \
         "${configFile}" > "$RUNTIME_DIR/config.json")
+      ${lib.optionalString enableGuestTproxy ''
+        (umask 077 && ${jq} \
+          --arg exit "$XRAY_SINGLE_PROXY_TAG" \
+          --argjson port ${toString proxyCfg.guestTproxyPort} \
+          --arg resolver ${lib.escapeShellArg proxyCfg.dns.remote.address} \
+          --argjson resolver_port ${toString proxyCfg.dns.remote.port} \
+          -f ${./script-blocks/xray-guest-tproxy.jq} \
+          "$RUNTIME_DIR/config.json" > "$RUNTIME_DIR/config.json.next")
+        mv "$RUNTIME_DIR/config.json.next" "$RUNTIME_DIR/config.json"
+      ''}
       ${lib.optionalString excludeServiceUserFromTun ''
         # proxy-suite's own daemons (the inbound XRay, replies to its clients included), and
         # OpenSSH's own user, stay out of the TUN; the uid is only known on this host.
@@ -522,6 +538,24 @@ let
         (umask 077 && ${jq} --argjson uids "$SERVICE_UIDS" '(.inbounds[] | select(.type == "tun") | .exclude_uid) = $uids' \
           "$RUNTIME_DIR/config.json" > "$RUNTIME_DIR/config.json.next")
         mv "$RUNTIME_DIR/config.json.next" "$RUNTIME_DIR/config.json"
+      ''}
+      ${lib.optionalString (pureXrayEnabled && enableOutboundTest && proxyCfg.preActivationCheck) ''
+        # One authenticated HTTP listener. Xray exposes the login as routing.user,
+        # so concurrent checks select their own exit without changing the live pin.
+        (umask 077 && ${pkgs.python3}/bin/python3 ${./xray-health.py} "$RUNTIME_DIR" ${toString outboundTestPort})
+        ${lib.optionalString probeLoginMainGroup ''
+          ${constants.ifPrivileged ''${chgrp} ${userControlGroup} "$RUNTIME_DIR/xray-health.json"''}
+          chmod 640 "$RUNTIME_DIR/xray-health.json"
+        ''}
+        ${constants.grantFileAcl pkgs ''"$RUNTIME_DIR/xray-health.json"'' probeLoginExtraGroups "r"}
+      ''}
+      ${lib.optionalString (pureXrayEnabled && enableOutboundTest && proxyCfg.scopedProbes.enable) ''
+        (umask 077 && ${pkgs.python3}/bin/python3 ${./xray-probes.py} "$RUNTIME_DIR" ${toString proxyCfg.scopedProbes.port})
+        ${lib.optionalString probeLoginMainGroup ''
+          ${constants.ifPrivileged ''${chgrp} ${userControlGroup} "$RUNTIME_DIR/xray-probes.json"''}
+          chmod ${if constants.privileged then "640" else "600"} "$RUNTIME_DIR/xray-probes.json"
+        ''}
+        ${constants.grantFileAcl pkgs ''"$RUNTIME_DIR/xray-probes.json"'' probeLoginExtraGroups "r"}
       ''}
       ${lib.optionalString (!pureXrayEnabled) ''
         # The probe and test listeners reach any exit past the routing rules and the kill
@@ -642,6 +676,7 @@ let
   startSocks = mkStartScript {
     runtimeDir = "${constants.runtimeDir}/proxy-suite-socks";
     configFile = tproxyFile;
+    enableGuestTproxy = proxyCfg.guestTproxyPort != null;
     # Rootless hosts cannot set SO_MARK, and have no TProxy rules to escape anyway.
     routingMark = if constants.privileged then globalTproxy.proxyMark else null;
     enableLocalProxyAuth = localProxyAuthEnabled;

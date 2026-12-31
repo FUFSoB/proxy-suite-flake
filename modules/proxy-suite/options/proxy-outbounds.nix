@@ -177,6 +177,16 @@ in
               '';
               example = "15s";
             };
+            fastestRepin = mkOption {
+              type = types.bool;
+              default = false;
+              description = ''
+                Pure Xray only: when the watcher moves this group off a failed member, pin the
+                fastest healthy member instead of the next one in declared order. Off: declared
+                order, like "failover" on sing-box. The `proxy groups repin` command always
+                picks the fastest, whatever this says.
+              '';
+            };
           };
         }
       );
@@ -225,6 +235,20 @@ in
         "ru-vps"
         "warp"
       ];
+    };
+
+    preActivationCheck = mkOption {
+      type = types.bool;
+      default = false;
+      description = ''
+        Gate activation on outbound health: `proxy-ctl` runs a real delay test and an
+        end-to-end TLS fetch through the outbound before pinning it (`proxy pin`, and
+        `proxy outbounds rank --select`, which then skips unhealthy candidates) and
+        before `proxy on`, `proxy tun on` and `proxy tproxy on` bring traffic up on a
+        pinned outbound. A failed check aborts the activation; the caller's `--force`
+        overrides, `--check`/`--no-check` flip a single run. Off by default: a broken
+        proxy otherwise also blocks the recovery commands that fix it.
+      '';
     };
 
     urlTest = {

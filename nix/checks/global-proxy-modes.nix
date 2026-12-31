@@ -63,6 +63,7 @@ let
     tunDefaultConfig
     tunManualFixture
     tunServiceConfig
+    tunExcludeConfig
     ;
 in
 {
@@ -238,6 +239,9 @@ in
       assert pkgs.lib.hasInfix "-6 rule add fwmark 1 table 100" tproxyManualStartScript;
       assert pkgs.lib.hasInfix "-6 rule del fwmark 1 table 100" tproxyManualStopScript;
       assert pkgs.lib.hasInfix "table inet singbox" tproxyManualNftRules;
+      # The local-default route makes marked destinations look local too. Only
+      # unmarked packets may take the local-host guard before TProxy.
+      assert pkgs.lib.hasInfix "meta mark != 1 fib daddr type local return" tproxyManualNftRules;
       # Only what the output chain marked, this host's own traffic: a neighbour routing
       # through this host is not handed the proxy.
       assert pkgs.lib.hasInfix
@@ -321,6 +325,19 @@ in
       assert inbound.iproute2_table_index == checkConstants.tunAutoRouteTableIndex;
       assert inbound.iproute2_rule_index == checkConstants.tunAutoRouteRulePriority;
       assert tunDefaultConfig.route.auto_detect_interface == true;
+      true
+    )
+    (
+      let
+        inbound = builtins.head (builtins.filter (item: item.tag == "tun-in") tunExcludeConfig.inbounds);
+      in
+      assert
+        inbound.route_exclude_address == [
+          "10.0.0.0/8"
+          "172.16.0.0/12"
+          "192.168.0.0/16"
+        ];
+      assert inbound.exclude_interface == [ "vm0" ];
       true
     )
     (ok (tunManualFixture.config.networking.nftables.enable))

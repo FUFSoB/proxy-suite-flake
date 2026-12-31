@@ -160,8 +160,9 @@ let
         ${reservedLines}
                   # Connections to this host itself (inbounds, sshd on a public address)
                   # are served here, not taken by the tproxy socket. A resolver this host
-                  # runs for the LAN is one of them.
-                  fib daddr type local return
+                  # runs for the LAN is one of them. Already-marked packets skip
+                  # this check: table 100's local default also makes them look local.
+                  meta mark != ${toString globalTproxy.fwmark} fib daddr type local return
         ${tproxyLocalSubnetLines}
         ${tproxyLanLines}
                   # Past lanInterfaces, only what the output chain below marked: a neighbour
@@ -171,6 +172,7 @@ let
     ${killSwitchForwardTag}
               chain output {
                   type route hook output priority mangle; policy accept;
+        ${lib.optionalString globalTproxy.externalHostDns "meta l4proto { tcp, udp } th dport 53 return"}
         ${reservedLines}
         ${tproxyLocalSubnetLines}
                   meta mark ${toString globalTproxy.proxyMark} return
@@ -235,8 +237,9 @@ let
           ${reservedLines}
                     iifname != "lo" ip saddr $RESERVED_IP return
                     iifname != "lo" ip6 saddr $RESERVED_IP6 return
-                    # This host's own addresses are served here, not detoured through the proxy.
-                    fib daddr type local return
+                    # This host's own addresses are served here. Marked app traffic
+                    # skips the local check, which its local-default route also matches.
+                    meta mark != ${toString mark} fib daddr type local return
           ${perAppTproxyLocalSubnetLines}
                     # The backend's forged UDP replies belong to the app's flow too; an unconnected
                     # app socket is no match for the tproxy lookup, so the listener would take them.

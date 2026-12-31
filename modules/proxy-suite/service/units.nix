@@ -281,6 +281,11 @@ let
     lib.optionalAttrs ctx.constants.privileged (
       {
         ProtectSystem = "strict";
+        # The start scripts hand large subscription caches to jq through bash
+        # here-strings; past a pipe's capacity bash writes them to a temp file,
+        # and ProtectSystem leaves /tmp read-only. Give each such unit its own
+        # writable /tmp.
+        PrivateTmp = true;
       }
       # "-": the socks unit may not have made its runtime directory yet.
       // lib.optionalAttrs (extra != [ ]) { ReadWritePaths = map (path: "-${path}") extra; }
@@ -1064,15 +1069,15 @@ let
       };
     }
     {
-      enable = proxyInboundsEnabled;
-      name = serviceNames.inboundStats;
+      enable = proxyEnabled;
+      name = "proxy-suite-doctor";
       value = {
-        description = "proxy-suite per-user inbound traffic collection";
+        description = "Periodic proxy-suite health check: re-pin when the pin's entrypoint is intercepted";
         wantedBy = [ "timers.target" ];
         timerConfig = {
           # OnActiveSec, not OnBootSec: see the autoProxy timer.
-          OnActiveSec = "5m";
-          OnUnitActiveSec = "5m";
+          OnActiveSec = "3m";
+          OnUnitActiveSec = "3m";
         };
       };
     }

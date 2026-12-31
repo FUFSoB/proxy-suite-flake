@@ -19,6 +19,12 @@ in
   options.services.proxy-suite.proxy = {
     enable = mkEnableOption "the local proxy";
 
+    guestTproxyPort = mkOption {
+      type = types.nullOr types.port;
+      default = null;
+      description = "Loopback TProxy listener for isolated VM ingress, using only the selected Xray exit. Requires Xray with first selection and a TCP remote DNS server. The host must supply its own ingress policy.";
+    };
+
     backend = mkOption {
       type = types.enum [
         "sing-box"

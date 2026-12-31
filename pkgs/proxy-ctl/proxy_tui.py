@@ -13,6 +13,7 @@ import stat
 import subprocess
 import tempfile
 import traceback
+from dataclasses import replace
 
 from rich.text import Text
 from textual import work
@@ -26,11 +27,11 @@ from textual.coordinate import Coordinate
 from textual.screen import ModalScreen, Screen
 from textual.suggester import Suggester
 from textual.theme import Theme
-from textual.widgets import Collapsible, DataTable, Input, Label, OptionList, RichLog, Select, Static, TabbedContent, TabPane
+from textual.widgets import Collapsible, DataTable, Input, Label, OptionList, RichLog, Select, Static, TabbedContent, TabPane, TextArea
 from textual.widgets.option_list import Option
 
 import proxy_model as model
-from proxy_model import CTL, STATE_ICONS, TABS, ctl, filter_rows, _natural, _read_states, _safe
+from proxy_model import STATE_ICONS, TABS, ctl, filter_rows, _natural, _read_states, _safe
 
 REFRESH_SECONDS = 3
 STATUS_STYLES = {"ok": "b ansi_green", "warn": "b ansi_yellow", "bad": "b ansi_red", "": "b"}
@@ -55,7 +56,7 @@ def pack(items, width, gap="   "):
 
 GLOBAL_KEYS = [
     ("enter", "actions for the selected row; a click opens them too"),
-    ("← → ⇥", "switch tab; 1-8 jump to one"),
+    ("← → ⇥", "switch tab; 1-9 jump to one"),
     ("/", "filter the rows, e.g. list:learned; esc clears"),
     ("click", "a column heading sorts by it, again reverses, a third time unsorts"),
     ("paste", "a link in the clipboard is added to this tab"),
@@ -179,12 +180,41 @@ def cell(name, value):
     return Text(value, style=CELL_STYLES.get(value, ""))
 
 
+def outbound_latencies(lines):
+    # CLI rows finish out of order; use header offsets so tags may contain spaces.
+    lines = iter(lines)
+    for header in lines:
+        if re.fullmatch(r"  TAG +(?:PING(?: +DELAY)?|DELAY|LATENCY) *", header):
+            break
+    else:
+        return
+    first, last = header.split()[1], header.split()[-1]
+    start, end = header.index(first), header.index(last)
+    for line in lines:
+        if not line.startswith("  ") or not line[:start].endswith("  "):
+            continue
+        tag = line[2:start].rstrip()
+        values = re.sub(r"\s+\d+/\d+$", "", line).rstrip()
+        value = values[end:].strip()
+        if first == "PING" and (last == "PING" or value == "-"):
+            ping = values[start:end].strip() if end != start else value
+            value = f"ping {ping}" if ping and ping != "-" else "-"
+        if tag and value:
+            yield tag, value
+
+
+def table_cell(name, value):
+    if name == "matches" and value and len(value) > 80:
+        value = value[:79] + "…"
+    return cell(name, value)
+
+
 def detail(tab, row, actions):
     """The selected row in full, and what can be done with it: beside or below the table when there is room."""
     text = Text()
     if row:
         for name, heading in tab.columns:
-            if heading and (value := row.get(name)):
+            if heading and (value := row.get(name)) not in (None, ""):
                 text.append(f"{heading:<11}", style="dim")
                 text.append_text(cell(name, value))
                 text.append("\n")
@@ -359,6 +389,18 @@ class Items(Vertical):
         self.show()
 
 
+def match_words(text):
+    words = []
+    for line in text.splitlines():
+        # Regex quantifiers, literal spaces and URL paths can contain separators.
+        if line.lstrip().lower().startswith("regexp:"):
+            words.append(line.lstrip())
+            continue
+        for part in line.split():
+            words.extend([part] if "://" in part or part.lower().startswith("regexp:") else part.split(","))
+    return model.items(words)
+
+
 class Form(Dialog):
     """What an action asks for, one box per field: tab moves on, enter runs once nothing is missing.
     Dismissed with {field: value}, or None."""
@@ -373,10 +415,12 @@ class Form(Dialog):
         self.current = model.form_current(action, row)
         self.values = model.form_start(action, row, remembered)
         self.tried = False  # enter pressed with something missing: what is, in red
+        self.matches = any(f.items and f.name == "matches" for f in action.fields)
+        self.invalid_values = None
 
     def compose(self) -> ComposeResult:
         fields = self.action.fields
-        with Vertical(classes="dialog form"):
+        with Vertical(classes="dialog form match-form" if self.matches else "dialog form"):
             yield Label(printable(self.heading), classes="dialog-title", markup=False)
             # Not a tab stop of its own: tab goes field to field.
             with VerticalScroll(classes="fields", can_focus=False):
@@ -390,10 +434,13 @@ class Form(Dialog):
                         for f in more:
                             yield from self.field(f)
             yield Static(classes="preview")
-            hints = ["tab next field", "→ completes"]
-            if any(f.items for f in fields):
-                hints.append("enter adds to a list; on a value, takes it out")
-            yield hint(*hints, ("enter/ctrl+s run", "submit"), ("esc cancel", "dismiss"))
+            if self.matches:
+                yield hint("tab next", "enter newline in Matches", ("ctrl+s save", "submit"), ("esc cancel", "dismiss"))
+            else:
+                hints = ["tab next field", "→ completes"]
+                if any(f.items for f in fields):
+                    hints.append("enter adds to a list; on a value, takes it out")
+                yield hint(*hints, ("enter/ctrl+s run", "submit"), ("esc cancel", "dismiss"))
 
     def field(self, f):
         """The label beside its box; under the box, what does not fit in it and what it can be."""
@@ -406,6 +453,10 @@ class Form(Dialog):
             # An edit of what a row holds may well end empty: nothing to mark there.
             yield Label(Text.assemble((f.label, "bold"), ("\noptional" if f.optional and not f.current else "", "dim")), classes="field-label")
             with Vertical(classes="field-box"):
+                if f.items and f.name == "matches":
+                    yield TextArea("\n".join(value), id="field-matches", placeholder="example.org, full:api.example.org, 10.0.0.0/8")
+                    yield Label("Paste lines, spaces or commas. Put each regexp: on its own line.", classes="field-hint")
+                    return
                 if f.items:
                     yield Items(f, model.items(value), self.current.get(f.name, []), choices, below)
                     return
@@ -417,6 +468,7 @@ class Form(Dialog):
                 yield Input(
                     value,
                     placeholder=shown,
+                    password=f.secret,
                     type="integer" if f.number else "text",
                     suggester=Completer(choices) if choices else None,
                     id=f"field-{f.name}",
@@ -431,7 +483,9 @@ class Form(Dialog):
         values = {}
         for f in self.action.fields:
             widget = self.query_one(f"#field-{f.name}")
-            if isinstance(widget, Items):
+            if isinstance(widget, TextArea):
+                values[f.name] = match_words(widget.text)
+            elif isinstance(widget, Items):
                 values[f.name] = widget.value
             else:
                 values[f.name] = "" if isinstance(widget, Select) and widget.is_blank() else str(widget.value)
@@ -443,15 +497,29 @@ class Form(Dialog):
     def show_preview(self):
         """The command the form runs, credentials blanked, or what it still needs: red once enter found it missing."""
         values = self.read()
+        if values == self.invalid_values:
+            return
+        self.invalid_values = None
         problems = [why for _, why in self.problems(values)]
         try:
             if problems:
                 raise ValueError("; ".join(problems))
             argv, stdin = model.form_argv(self.action, self.row, values, self.app.states, self.choices, self.current)
-            text = Text(printable(model.shown(argv, stdin=stdin)), style="dim")
+            command = model.shown(argv, stdin=stdin)
+            if self.matches:
+                count = len(values["matches"])
+                if not count:
+                    command = "Clear all matches? The rule will match nothing."
+                elif len(command) > 76:
+                    name = values.get("name") or values.get("target") or self.row["name"]
+                    command = f"{count} matches · {name} → {values.get('target') or self.row['target']}"
+            text = Text(printable(command), style="dim")
         except (ValueError, IndexError) as e:  # what is missing, or an unbalanced quote
             text = Text(f"✗ {e}", style="red" if self.tried else "dim")
         _update(self.query_one(".preview", Static), text)
+
+    def on_text_area_changed(self, _):
+        self.show_preview()
 
     def on_input_changed(self, _):
         self.show_preview()
@@ -481,11 +549,38 @@ class Form(Dialog):
             self.show_preview()
             return
         try:
-            model.form_argv(self.action, self.row, values, self.app.states, self.choices, self.current)
+            argv, _ = model.form_argv(self.action, self.row, values, self.app.states, self.choices, self.current)
         except (ValueError, IndexError):
             self.show_preview()  # says why
             return
-        self.dismiss(values)
+        if argv[:2] == ["proxy", "rules"]:
+            field, prefix = "priority", ""
+            try:
+                if values.get("priority"):
+                    ctl._rule_parse_priority(values["priority"])
+                if values.get("target"):
+                    field = "target"
+                    ctl._rule_check_target(values["target"].strip())
+                if values.get("name", "").strip() and not ctl._rule_name_ok(values["name"].strip()):
+                    field = "name"
+                    raise ValueError("Name: use up to 64 letters, digits, dots, dashes or underscores")
+                field = "matches"
+                existing = set(self.current.get(field, []))
+                for i, word in enumerate(values.get(field, []), 1):
+                    if word not in existing:
+                        prefix = f"Match {i}: "
+                        if word in ("--name", "--priority"):
+                            raise ValueError(f"Not a match: {word}")
+                        ctl._rule_match(word)
+            except (SystemExit, ValueError) as error:
+                self.invalid_values = values
+                self.query_one(f"#field-{field}").focus()
+                _update(self.query_one(".preview", Static), Text(prefix + printable(str(error)), style="red"))
+                return
+        if self.matches and not values["matches"]:
+            self.app.push_screen(Confirm(f"Clear all matches from {self.row['name']}?"), lambda ok: ok and self.dismiss(values))
+        else:
+            self.dismiss(values)
 
 
 class Confirm(Dialog):
@@ -646,7 +741,7 @@ class MainScreen(Screen):
     BINDINGS = [
         Binding("left,shift+tab", "app.tab(-1)", priority=True),
         Binding("right,tab", "app.tab(1)", priority=True),
-        *(Binding(str(n), f"app.jump({n - 1})") for n in range(1, 9)),
+        *(Binding(str(n), f"app.jump({n - 1})") for n in range(1, 10)),
         Binding("enter", "app.menu", priority=True),
         Binding("question_mark", "app.help"),
         Binding("slash", "app.filter"),
@@ -724,7 +819,12 @@ class ProxyTui(App):
     .dialog Input { width: 1fr; border: tall $border-blurred; }
     .dialog Input:focus { border: tall $border; }
     .form { width: 84; }
+    .form TextArea { height: 9; max-height: 36vh; border: tall $border-blurred; }
+    .form TextArea:focus { border: tall $border; }
     .form .fields { height: auto; max-height: 70vh; background: $background; }
+    .match-form { height: 90vh; max-height: 30; }
+    .match-form .fields { height: 1fr; max-height: 100%; }
+    .match-form .preview { max-height: 2; overflow-y: auto; }
     .field { height: auto; }
     .field-label { width: 16; padding: 1 1 0 0; }
     .field-box { width: 1fr; height: auto; }
@@ -753,6 +853,9 @@ class ProxyTui(App):
         super().__init__()
         self.states = _read_states()
         self.tabs = {t.id: t for t in TABS}
+        self.latencies = {}
+        tab = self.tabs["outbounds"]
+        self.tabs[tab.id] = replace(tab, columns=[*tab.columns[:2], ("latency", "Latency"), *tab.columns[2:]])
         self.shown = model.available_tabs(self.states)
         self.rows = {}  # tab id -> {row key: row}
         self.filters = {}  # tab id -> text
@@ -880,10 +983,13 @@ class ProxyTui(App):
             self.feedback("cannot read service states: showing the last good read", False)
             return
         rows = model.unique_keys(rows)
+        if tab_id == "outbounds":
+            for row in rows:
+                row["latency"] = self.latencies.get(row["tag"], "")
         self.loaded[tab_id] = (states, visible, status, rows, summary)
         self.states, self.status = states, status
         # A read root could do: ! retries runs, not reads, so the way out is the whole TUI under sudo.
-        if model.needs_root(summary.splitlines(), 1):
+        if not self.tabs[tab_id].declared and model.needs_root(summary.splitlines(), 1):
             summary += "\n#: run proxy-tui as root with sudo"
         self.show_status()
         if visible != self.shown:
@@ -892,7 +998,8 @@ class ProxyTui(App):
                 return  # show_tabs moved to another tab, which loads itself
         if text := self.filters.get(tab_id):
             rows = filter_rows(rows, self.tabs[tab_id].columns, text)
-            summary = f"filter: {text} ({len(rows)} rows) · esc clears" + (f"\n{summary}" if summary else "")
+            note = " · clear to reorder" if tab_id == "routing" else ""
+            summary = f"filter: {text} ({len(rows)} rows) · esc clears{note}" + (f"\n{summary}" if summary else "")
         elif self.tabs[tab_id].tree:
             rows = model.fold_rows(rows, self.collapsed.get(tab_id, set()))
         if sort := self.sorts.get(tab_id):
@@ -912,17 +1019,20 @@ class ProxyTui(App):
             # The same rows: change only the cells that changed, so cursor and scroll stay put.
             for r in rows:
                 for name, _ in tab.columns:
-                    value = cell(name, r.get(name))
+                    value = table_cell(name, r.get(name))
                     if table.get_cell(r["key"], name) != value:
-                        table.update_cell(r["key"], name, value)
+                        table.update_cell(r["key"], name, value, update_width=name == "latency")
             self.selection_changed()
             return
         selected = self.selected_key(tab_id)
+        position = table.cursor_row
         table.clear()
         for r in rows:
-            table.add_row(*(cell(name, r.get(name)) for name, _ in tab.columns), key=r["key"])
+            table.add_row(*(table_cell(name, r.get(name)) for name, _ in tab.columns), key=r["key"])
         if selected in keys:
             table.move_cursor(row=keys.index(selected), animate=False)
+        elif tab_id == "routing" and keys:
+            table.move_cursor(row=min(position, len(keys) - 1), animate=False)
         self.selection_changed()
 
     def show_tabs(self, visible):
@@ -948,7 +1058,11 @@ class ProxyTui(App):
     # --- acting ---------------------------------------------------------------
 
     def applicable(self, row):
-        return model.applicable(self.tabs[self.active_tab()], row)
+        tab_id = self.active_tab()
+        actions = model.applicable(self.tabs[tab_id], row)
+        if tab_id == "routing" and self.filters.get(tab_id):
+            return [a for a in actions if a.key not in ("plus", "minus")]
+        return actions
 
     def check_action(self, action, parameters):
         if action in ("retry_root", "switch_root"):
@@ -1089,12 +1203,18 @@ class ProxyTui(App):
 
         def filled(values):
             if values is not None:
-                self.typed[action.label] = values
+                self.typed[action.label] = {k: v for k, v in values.items() if k not in {f.name for f in action.fields if f.secret}}
                 with_values(values)
 
         if action.fields:
             title = action.label.removesuffix("…")
-            self.push_screen(Form(title[:1].upper() + title[1:], action, row, self.typed.get(action.label)), filled)
+            remembered = self.typed.get(action.label)
+            if self.active_tab() == "routing":
+                if action.key == "n":
+                    remembered = None
+                elif row:
+                    title += f" · {row['name']}"
+            self.push_screen(Form(title[:1].upper() + title[1:], action, row, remembered), filled)
         else:
             with_values()
 
@@ -1102,7 +1222,7 @@ class ProxyTui(App):
         """stdin: text proxy-ctl reads (argv says "-"); only for runs that stay in the TUI."""
         command = model.shown(argv)  # only shown: credentials blanked
         if mode in ("suspend", "pause"):
-            self.foreground(mode, [CTL, *argv])
+            self.foreground(mode, model.command_line(argv), model.is_command(argv))
             return
         # A wrapped QR code no longer scans: it scrolls sideways instead.
         dialog = Output(command, wrap="--qr" not in argv) if mode == "dialog" else None
@@ -1111,9 +1231,9 @@ class ProxyTui(App):
         self.feedback(f"… {command}")
         self.stream(command, argv, dialog, mode == "copy", stdin)
 
-    def foreground(self, mode, argv):
+    def foreground(self, mode, argv, declared=False):
         with self.suspend():
-            ctl._run_foreground(argv, env=model.app_env() if argv[1:2] in (["apps"], ["wrap"]) else None)
+            ctl._run_foreground(argv, env=model.app_env() if declared or argv[1:2] in (["apps"], ["wrap"]) else None)
             if mode == "pause":
                 try:
                     input("\n[enter] back to proxy-tui")
@@ -1132,6 +1252,8 @@ class ProxyTui(App):
                 out.append(line.rstrip("\n"))
                 if dialog:
                     self.call_from_thread(dialog.write, out[-1])
+                elif out[-1].startswith("Progress: "):
+                    self.call_from_thread(self.feedback, model.redact(out[-1]))
             status = p.wait()
         except OSError as e:
             out.append(f"cannot run proxy-ctl: {e}")
@@ -1147,6 +1269,8 @@ class ProxyTui(App):
         # The bar is on screen for anyone to see: a link in it, copied or in an error, blanked.
         message = f"{model.redact(last)}  ({command})" if last else command
         self.last_output = (command, "\n".join(out))
+        if argv[:2] == ["proxy", "outbounds"] and argv[2:3] in (["test"], ["rank"]):
+            self.latencies.update(outbound_latencies(out))
         if status == -signal.SIGTERM and dialog:
             self.feedback(f"stopped: {command}", False)
             return
@@ -1159,7 +1283,7 @@ class ProxyTui(App):
                 dialog.write(f"\x1b[31m(exit status {status})\x1b[0m")
         hints = ["o: full output"] if len(out) > 1 and not dialog else []
         self.retry = None
-        if model.needs_root(out, status):
+        if model.needs_root(out, status, argv):
             self.retry = ("dialog" if dialog else "copy" if copy else "run", argv, stdin)
             hints.append("!: retry as root")
             if dialog:

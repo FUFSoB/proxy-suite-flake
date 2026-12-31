@@ -390,7 +390,9 @@ telegram, google, cloudflare, private and the like (pkgs/sing-geoip-extended.nix
     tun = {
       address = "172.19.0.1/30";
       enable = false;
+      excludeInterfaces = [ ];
       interface = "singtun0";
+      localSubnets = [ ];
       mtu = 1400;
     };
     urlTest = {
@@ -485,6 +487,8 @@ telegram, google, cloudflare, private and the like (pkgs/sing-geoip-extended.nix
   };
   tui = {
     enable = true;
+    hideTabs = [ ];
+    tabs = { };
   };
   userControl = {
     enable = false;

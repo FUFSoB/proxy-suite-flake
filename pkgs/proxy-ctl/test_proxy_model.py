@@ -599,7 +599,7 @@ class ModelTest(unittest.TestCase):
         self.assertEqual([(r["tag"], r["mark"], r["notes"]) for r in rows], [("a", "▸", "via b"), ("b", "★", "never picked")])
         self.assertIn("Pinned: b", summary)
         with mock.patch.object(ctl, "env", lambda name, default="": ""):
-            self.assertEqual([a.key for a in model.applicable(tab, rows[1])], ["p", "t", "ctrl+t", "T", "n", "g", "y", "plus", "minus", "h", "H", "x", "s", "c", "Q", "J", "k", "K", "V"])
+            self.assertEqual([a.key for a in model.applicable(tab, rows[1])], ["p", "t", "ctrl+t", "Y", "ctrl+y", "T", "R", "n", "g", "y", "plus", "minus", "h", "H", "x", "s", "c", "Q", "J", "k", "K", "V"])
         chain = next(a for a in tab.actions if a.key == "h")
         self.assertEqual(form(chain, rows[1], tag="c", source='{"type": "socks"}'), (["proxy", "outbounds", "add", "c", "-", "--detour", "b"], '{"type": "socks"}'))
         through = next(a for a in tab.actions if a.key == "H")
@@ -714,6 +714,19 @@ class ModelTest(unittest.TestCase):
         add = next(a for a in outbounds.actions if a.key == "n")
         # JSON has spaces in it: all of it on stdin.
         self.assertEqual(form(add, source='{"type": "socks"}'), (["proxy", "outbounds", "add", "-"], '{"type": "socks"}'))
+
+    def test_scalar_form_current_prefills_and_compares_all_fields(self):
+        action = model.Action("e", "edit", lambda r, v, _: [v["url"], *v["candidates"]], fields=[
+            model.Field("url", "URL", current=lambda r: r["url"]),
+            model.Field("candidates", "Candidates", optional=True, items=True, current=lambda r: r["candidates"]),
+        ])
+        row = {"url": "https://example.com/a?title=two words", "candidates": ["de", "nl"]}
+        self.assertEqual(model.form_current(action, row), row)
+        self.assertEqual(model.form_start(action, row, {"url": "stale", "candidates": ["old"]}), row)
+        self.assertEqual(model.form_problem(action, row, row), "Nothing changed yet")
+        self.assertEqual(form_argv(action, row, url=row["url"], candidates=[]), [row["url"]])
+        self.assertEqual(form_argv(action, row, url="https://example.com/new", candidates=["de", "nl"]),
+                         ["https://example.com/new", "de", "nl"])
 
     def test_every_form_opens(self):
         """Every action that asks: fields named once, its choices readable or empty when state is not,
@@ -904,6 +917,87 @@ class MitmTabTest(unittest.TestCase):
     def test_absent_without_mitm(self):
         with mock.patch.dict(os.environ, {"MITM_ENABLED": "0"}):
             self.assertFalse(self.tab.available({}))
+
+class DeclaredTabTest(unittest.TestCase):
+    """Tab files: loaded, overridden by id, refused with a reason, and their commands run as declared."""
+
+    def write(self, d, name, spec):
+        os.makedirs(os.path.join(d, "tabs"), exist_ok=True)
+        with open(os.path.join(d, "tabs", name), "w") as f:
+            f.write(spec if isinstance(spec, str) else json.dumps(spec))
+
+    def tab(self, **over):
+        return {"id": "vpn", "title": "VPN", "columns": [["name", "Name"]], "rows": ["printf", '[{"key":"a","name":"corp","state":"down"}]'], **over}
+
+    def test_load_override_order_hide(self):
+        with tempfile.TemporaryDirectory() as sys_dir, tempfile.TemporaryDirectory() as user_dir:
+            self.write(sys_dir, "vpn.json", self.tab(title="System", order=5))
+            self.write(user_dir, "vpn.json", self.tab(title="Mine", order=5))
+            self.write(sys_dir, "services.json", self.tab(id="services", title="Units", order=0))
+            with open(os.path.join(user_dir, "settings.json"), "w") as f:
+                json.dump({"hide": ["inbound-users"]}, f)
+            tabs = model.arrange(model.BUILTIN_TABS, [sys_dir, user_dir])
+            ids = [t.id for t in tabs]
+            self.assertEqual(ids[:2], ["services", "vpn"])
+            self.assertEqual(tabs[0].title, "Units")
+            self.assertEqual(tabs[1].title, "Mine")
+            self.assertNotIn("inbound-users", ids)
+            self.assertEqual(len(ids), len(model.BUILTIN_TABS))
+            rows, _ = model.load_tab(tabs[1], {})
+            self.assertEqual(rows, [{"key": "a", "name": "corp", "state": "down"}])
+
+    def test_no_files_change_nothing(self):
+        with tempfile.TemporaryDirectory() as d:
+            self.assertEqual(model.arrange(model.BUILTIN_TABS, [d, os.path.join(d, "missing")]), model.BUILTIN_TABS)
+
+    def test_broken_file_and_rows_say_why(self):
+        with tempfile.TemporaryDirectory() as d:
+            self.write(d, "bad.json", "{not json")
+            self.write(d, "fails.json", self.tab(id="fails", rows=["sh", "-c", "echo nope >&2; exit 3"]))
+            self.write(d, "notlist.json", self.tab(id="notlist", rows=["echo", "{}"]))
+            tabs = {t.id: t for t in model.arrange([], [d])}
+            self.assertIn("bad.json", model.load_tab(tabs["bad"], {})[1])
+            self.assertEqual(model.load_tab(tabs["fails"], {}), ([], "✗ nope"))
+            self.assertIn("not a JSON list", model.load_tab(tabs["notlist"], {})[1])
+
+    def test_secret_in_argv_is_refused(self):
+        spec = self.tab(actions=[{"key": "u", "label": "up", "argv": ["vpn", "--pw={field.pw}"], "fields": [{"name": "pw", "secret": True}]}])
+        with self.assertRaisesRegex(ValueError, "secret field pw"):
+            model.declared_tab(spec)
+
+    def test_action_argv_stdin_when_and_shown(self):
+        tab = model.declared_tab(self.tab(actions=[
+            {"key": "u", "label": "Connect", "when": {"name": "corp", "state": "down"}, "argv": ["corp-vpn", "up", "--user", "{field.user}", "{row.name}"],
+             "fields": [{"name": "user"}, {"name": "pw", "secret": True}, {"name": "otp", "secret": True, "optional": True}],
+             "stdin": "{field.pw}\n{field.otp}\n"},
+            {"key": "d", "label": "Down", "when": {"state": ["up", "connecting"]}, "argv": ["corp-vpn", "down"]},
+            {"key": "x", "label": "Extra", "argv": ["tool", "{field.many}"], "fields": [{"name": "many", "items": True}]},
+        ]))
+        up, down, extra = tab.actions
+        row = {"key": "a", "name": "corp", "state": "down"}
+        self.assertEqual(model.applicable(tab, row), [up, extra])
+        self.assertEqual(model.applicable(tab, {**row, "state": "up"}), [down, extra])
+        argv, stdin = model.form_argv(up, row, {"user": "a b --rm", "pw": " p w ", "otp": "123"}, {})
+        self.assertTrue(model.is_command(argv))
+        self.assertEqual(argv, ["corp-vpn", "up", "--user", "a b --rm", "corp"])
+        self.assertEqual(stdin, " p w \n123\n")
+        self.assertEqual(model.command_line(argv), list(argv))
+        line = model.shown(argv, stdin=stdin)
+        self.assertNotIn("p w", line)
+        self.assertNotIn("123", line)
+        self.assertIn("< <secret>", line)
+        self.assertNotIn("proxy-ctl", line)
+        self.assertFalse(model.needs_root(["Access denied"], 1, argv))
+        self.assertEqual(model.form_argv(extra, None, {"many": ["x", "y z"]}, {})[0], ["tool", "x", "y z"])
+        # Secrets are never what a form opens with next time.
+        self.assertEqual(model.form_start(up, row, {"user": "me", "pw": "p"}), {"user": "me"})
+        p = model.popen(model.Command(["cat"]), stdin="hello\n")
+        self.assertEqual(p.stdout.read(), "hello\n")
+        self.assertEqual(p.wait(), 0)
+        p.stdout.close()
+
+    def test_proxy_ctl_argv_still_goes_through_proxy_ctl(self):
+        self.assertEqual(model.command_line(["status"]), ["proxy-ctl", "status"])
 
 
 if __name__ == "__main__":
