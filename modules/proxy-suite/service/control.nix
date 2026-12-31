@@ -86,6 +86,9 @@ in
     withCurlImpersonate = cfg.tools.curlImpersonate.enable;
     env = {
       CLASH_API = "http://127.0.0.1:${toString singBoxCfg.clashApiPort}";
+      # What `proxy groups watch` runs against: the Clash loop on sing-box, the
+      # probe-and-repin variant on pure Xray.
+      PROXY_BACKEND = proxyCfg.backend;
       # The declared tabs' directory; a user's ~/.config/proxy-suite/tui comes after it.
       TUI_DIR = toString tuiDir;
       # The TUN backends' own, root's alone (`debug conns --backend`).

@@ -727,7 +727,9 @@ let
   groupTags = builtins.attrNames proxyCfg.groups;
   # proxy-suite-outbound-groups moves failover groups, and "failover" selection, along. Runtime
   # groups can be failover too, so it runs with every Clash API; with nothing to watch it idles.
-  outboundGroupsWatch = proxyEnabled && clashApiEnabled;
+  # Pure Xray has no Clash API, but the same unit runs its probe-and-repin variant there when
+  # a group is declared.
+  outboundGroupsWatch = proxyEnabled && (clashApiEnabled || (pureXrayEnabled && groupTags != [ ]));
   # proxy-suite-clash-api: the Clash API for those in the groups, as their scopes allow; the
   # secret itself stays root's. With listener.auth alone, userControl.group only reads.
   clashBrokerEnabled =

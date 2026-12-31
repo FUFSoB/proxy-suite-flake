@@ -177,6 +177,16 @@ in
               '';
               example = "15s";
             };
+            fastestRepin = mkOption {
+              type = types.bool;
+              default = false;
+              description = ''
+                Pure Xray only: when the watcher moves this group off a failed member, pin the
+                fastest healthy member instead of the next one in declared order. Off: declared
+                order, like "failover" on sing-box. The `proxy groups repin` command always
+                picks the fastest, whatever this says.
+              '';
+            };
           };
         }
       );

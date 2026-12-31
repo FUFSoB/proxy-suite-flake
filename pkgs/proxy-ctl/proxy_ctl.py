@@ -126,6 +126,8 @@ Changes and secrets need root or the userControl group.
   proxy groups members <tag> set [member...]
                                          exactly these members, in this order
   proxy groups strategy <tag> failover|urltest|selector
+  proxy groups repin <tag> [--force]     re-test the members, pin the fastest healthy one
+                                         (--force: over a pin; --json: for the front ends)
   proxy priority [list]                  the top level in the order it is picked in
   proxy priority <tag> <n>|up|down|--clear
                                          lower goes first; up/down renumbers the top level
@@ -972,6 +974,7 @@ COMPLETE = {
             "rm": "remove a group added with groups add",
             "members": "add or remove a group's members",
             "strategy": "how a group picks: failover, urltest or selector",
+            "repin": "re-test the members, pin the fastest healthy one",
         }
     },
     "proxy groups add": {
@@ -987,6 +990,7 @@ COMPLETE = {
     },
     "proxy groups rm": {"args": lambda: {g: "" for g, i in _outbound_groups().items() if i.get("runtime")}},
     "proxy groups members": {"args": lambda: {g: "" for g, i in _outbound_groups().items() if i.get("runtime")}},
+    "proxy groups repin": {"args": lambda: dict.fromkeys(_outbound_groups(), ""), "flags": {"--force": "re-pick even over a pin", "--json": "one JSON object"}},
     "proxy groups strategy": {"args": lambda: {g: "" for g, i in _outbound_groups().items() if i.get("runtime")}},
     "proxy priority": {"args": lambda: {"list": "the top level in order", **{_s(t): "" for t in _outbound_inventory().get("top") or []}}},
     "proxy mode": {"args": lambda: {"default": f"config default ({_route_mode_default()})", **ROUTE_MODE_LABELS}},
@@ -2576,6 +2580,54 @@ def _healthy_outbound(probe=None):
     return None
 
 
+def _healthy_members(tags, probe=None, shares=None):
+    """[(tag, ms), ...] the tags whose entrypoint TLS probe passes, probed concurrently,
+    fastest first. Tags with nothing to handshake with (WARP, SSH, JSON-declared) are
+    left out: an entrypoint probe cannot speak for them."""
+    probe = probe or _probe_tls
+    shares = shares if shares is not None else \
+        read_json_or(_runtime_file("outbound-share.json"), {}).get("outbounds") or {}
+    targets = {t: _share_tls_target(t, shares) for t in tags}
+    testable = [t for t in tags if targets[t]]
+    with ThreadPoolExecutor(max_workers=PROBE_WORKERS) as pool:
+        results = {t: pool.submit(probe, *targets[t]) for t in testable}
+        healthy = [(t, int(r.result()[:-3])) for t, r in results.items() if r.result().endswith(" ms")]
+    return sorted(healthy, key=lambda pair: pair[1])
+
+
+def _repin_group(group, mode="fastest", probe=None, force=False, start=None):
+    """Re-test a group's members and pin it to the fastest (mode "fastest") or the first
+    (mode "first", declared order) healthy one. Returns the switch made.
+
+    Honors an existing pin unless force. Nothing healthy: (None, reason) — the group
+    keeps what it has rather than block on a guess.
+    """
+    start = start or _start_pin_unit
+    _require_outbound_inventory()
+    groups = _outbound_groups()
+    info = groups.get(group) if isinstance(group, str) else None
+    if info is None:
+        die(f"Unknown group: {group}")
+    pinned = _s(info.get("pinned") or "")
+    if pinned and not force:
+        return None, f"pinned to {pinned}; unpin or --force to re-pick"
+    disabled = set(_outbound_disabled())
+    members = [m for m in info.get("members") or [] if m != "block" and m not in disabled]
+    if not members:
+        return None, "no enabled member to test"
+    healthy = _healthy_members(members, probe=probe)
+    if not healthy:
+        return None, "no member passed the entrypoint TLS probe"
+    if mode != "fastest":
+        order = {m: i for i, m in enumerate(members)}
+        healthy = sorted(healthy, key=lambda pair: order[pair[0]])
+    winner = healthy[0][0]
+    if winner == pinned:
+        return None, f"{winner} already picked and healthy"
+    start(f"{group}/{winner}")
+    return winner, f"{winner} ({healthy[0][1]} ms)"
+
+
 def doctor_report(quick=False, fix=False, progress=None):
     """The battery: one dict per check, then a verdict. Check statuses: ok, warn, bad, skip.
 
@@ -3629,6 +3681,155 @@ class GroupWatch:
             time.sleep(1)
 
 
+class XrayGroupWatch(GroupWatch):
+    """Failover groups on the pure Xray backend, which has no Clash API to switch.
+
+    The same health bookkeeping and the same watchdog hints as GroupWatch, but a member is
+    tested with the entrypoint TLS probe (`_probe_tls` sees a DPI block as a bad cert or a
+    reset, which a ping would miss), and a group is moved by starting its pin unit
+    (`proxy-suite-outbound-pin@<group>/<member>`), which persists the pin and restarts the
+    backend on it. urltest groups and selector groups left unpinned are not moved: Xray
+    picks the first, and a hand pin stays until its holder unpins it. Only failover groups
+    without a pin are repinned, to the fastest healthy member (the probe's own latency)
+    when the group asks for that, else the first in declared order.
+    """
+
+    def __init__(self, probe=None, shares=None, start=None, **kwargs):
+        super().__init__(**kwargs)
+        self.probe = probe or _probe_tls
+        # None: read once per step, as _healthy_members does.
+        self._shares = shares
+        self.start = start or _start_pin_unit
+        self.last_ms = {}  # tag -> its last probe's latency, for the fastest-member pick
+
+    def shares(self):
+        if self._shares is None:
+            self._shares = read_json_or(_runtime_file("outbound-share.json"), {}).get("outbounds") or {}
+        return self._shares
+
+    def test(self, tag, url):  # noqa: ARG002 - the Clash test's signature, kept for record()
+        if self.no_ipv4(tag):
+            self.without_ipv4.add(tag)
+            self.last_ms.pop(tag, None)
+            return False
+        self.without_ipv4.discard(tag)
+        target = _share_tls_target(tag, self.shares())
+        if target is None:
+            # An entrypoint a TLS probe cannot speak for: never tested down by this watcher.
+            # Its own watchdog (the AmneziaWG one) still hints, and a hint keeps its mark.
+            self.last_ms.pop(tag, None)
+            return True
+        result = self.probe(*target)
+        if result.endswith(" ms"):
+            self.last_ms[tag] = int(result[:-3])
+            return True
+        self.last_ms.pop(tag, None)
+        return False
+
+    def pick(self, info, now, disabled):
+        """The member to repin, or None to leave the group alone. Unpinned failover and
+        selector groups only: a pin is the holder's, urltest is not this watcher's to move.
+        Uses this pass's probes (test() remembered the latency of each passing member)."""
+        if info.get("strategy") not in ("failover", "selector") or info.get("pinned"):
+            return None
+        members = [m for m in info.get("members") or [] if m != "block" and m not in disabled]
+        # Members the counter still holds up but whose probe has not passed just now:
+        # not eligible; and ones it never can test (WARP, SSH) ride their up-state.
+        healthy = [(m, self.last_ms[m]) for m in members if self.up(m) and m in self.last_ms]
+        healthy += [(m, None) for m in members if self.up(m) and m not in self.last_ms and not _share_tls_target(m, self.shares())]
+        if not healthy:
+            return None  # nothing works: moving would only flap
+        if info.get("fastestRepin"):
+            healthy.sort(key=lambda pair: (pair[1] is None, pair[1] or 0))
+        else:
+            order = {m: i for i, m in enumerate(members)}
+            healthy.sort(key=lambda pair: order[pair[0]])
+        best = healthy[0][0]
+        if best == now:
+            return None
+        if now in members and self.up(now):
+            # The 2-miss rule: the member in use only leaves when its counter has taken it
+            # down. With failback, an earlier member that works again takes over sooner.
+            if not info.get("failback", True):
+                return None
+            order = {m: i for i, m in enumerate(members)}
+            if order.get(best, len(members)) >= order.get(now, len(members)):
+                return None
+        return best
+
+    def step(self, inventory, hinted=()):
+        """One pass, as GroupWatch.step, but switching by pin unit and re-probing for the
+        pick: the last pass's results decide, so a down-event lands on the member that is
+        healthy right now, fastest of those when the group asks for that."""
+        groups = self.watched(inventory)
+        if not groups:
+            return []
+        disabled = set(inventory.get("disabled") or [])
+        now_clock = self.clock()
+        hinted = set(hinted) & {m for info in groups.values() for m in info.get("members") or [] if m != "block"}
+        results = {}
+        for tag in sorted(hinted):
+            results[tag] = self.test(tag, "")
+            self.record(tag, results[tag], hinted=True)
+        switches = []
+        nows = self.currently()
+        for name in self.inner_first(groups):
+            info = groups[name]
+            members = [m for m in info.get("members") or [] if m != "block"]
+            touched = bool(hinted & set(members))
+            if info.get("strategy") not in ("failover", "selector") or info.get("pinned"):
+                continue
+            if not touched and self.due.get(name, 0) > now_clock:
+                continue
+            self.due[name] = now_clock + _duration(info.get("interval"))
+            for tag in members:
+                if tag in disabled:
+                    continue
+                if tag not in results:
+                    results[tag] = self.test(tag, "")
+                    self.record(tag, results[tag])
+            target = self.pick(info, nows.get(name, ""), disabled)
+            if target is None:
+                continue
+            self.start(f"{name}/{target}")
+            print(f"{name}: {nows.get(name) or '-'} -> {target}", file=sys.stderr)
+            nows[name] = target
+            switches.append((name, target))
+        return switches
+
+    @staticmethod
+    def currently():
+        """{group: the member the running config pins}, from the inventory: Xray dials the
+        pin, or the first member, and only a restart changes that."""
+        inventory = _outbound_inventory()
+        groups = inventory.get("groups") or {}
+        return {g: _s((v or {}).get("pinned") or (v or {}).get("members", [""])[0] or "")
+                for g, v in groups.items() if isinstance(v, dict)}
+
+    def write_state(self):
+        path = os.path.join(_groups_dir(), "groups-state.json")
+        try:
+            fd, tmp = tempfile.mkstemp(dir=_groups_dir(), prefix=".groups-state.")
+            with os.fdopen(fd, "w", encoding="utf-8") as f:
+                json.dump(self.state(self.currently()), f)
+                os.fchmod(f.fileno(), 0o644)
+            os.replace(tmp, path)
+        except OSError:
+            pass
+
+
+def _watch_xray():
+    """Whether this host's backend is pure Xray: no Clash API, so the groups watcher runs
+    the probe-and-repin loop instead of the Clash one. PROXY_BACKEND is what the module
+    builds in (control.nix); without it, a Clash API that answers decides."""
+    if _s(os.environ.get("PROXY_BACKEND", "")) == "xray":
+        return True
+    if _s(os.environ.get("PROXY_BACKEND", "")) in ("sing-box", "hybrid"):
+        return False
+    status, _ = _clash("GET", "/proxies", timeout=5)
+    return status != 200
+
+
 def _group_file(tag):
     return os.path.join(_runtime_dir("outbound"), f"{tag}.group")
 
@@ -3742,8 +3943,9 @@ def cmd_groups(verb="list", *args):
     if verb == "list":
         _groups_list()
     elif verb == "watch":
-        # proxy-suite-outbound-groups' ExecStart.
-        GroupWatch().run()
+        # proxy-suite-outbound-groups' ExecStart. Pure Xray has no Clash API to switch:
+        # the probe-and-repin variant there.
+        (XrayGroupWatch if _watch_xray() else GroupWatch)().run()
     elif verb == "add":
         rest, opts = _group_options(args, GROUP_ADD_SHAPE)
         if not rest:
@@ -3805,6 +4007,24 @@ def cmd_groups(verb="list", *args):
             _write_group_file(tag, data)
         _runtime_reload()
         print(f"{tag}: {', '.join(members) or '(members from --sub/--match only)'}")
+    elif verb == "repin":
+        rest = [a for a in args if not a.startswith("-")]
+        flags = {a for a in args if a.startswith("-")}
+        if flags - {"--force", "--json"} or len(rest) != 1:
+            usage("proxy groups repin <tag> [--force] [--json]")
+        tag = rest[0]
+        _progress(f"Testing the members of {tag}")
+        winner, detail = _repin_group(tag, force="--force" in flags)
+        if winner is None:
+            message = f"{tag}: {detail}"
+            if "--json" not in flags:
+                die(message)
+            print(json.dumps({"group": tag, "pinned": "", "detail": detail}))
+            return
+        if "--json" in flags:
+            print(json.dumps({"group": tag, "pinned": winner, "detail": detail}))
+        else:
+            print(f"{tag}: pinned {detail}")
     elif verb == "strategy":
         if len(args) != 2 or args[1] not in GROUP_STRATEGIES:
             usage(f"proxy groups strategy <tag> {'|'.join(GROUP_STRATEGIES)}")
@@ -3816,7 +4036,7 @@ def cmd_groups(verb="list", *args):
         _runtime_reload()
         print(f"{tag}: {strategy}")
     else:
-        usage("proxy groups [list|add|rm|members|strategy]")
+        usage("proxy groups [list|add|rm|members|repin|strategy]")
 
 
 # --- priority -----------------------------------------------------------------

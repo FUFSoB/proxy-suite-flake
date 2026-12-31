@@ -194,6 +194,7 @@ let
       enableZapretDirect ? false,
       enableZapretProxy ? false,
       excludeServiceUserFromTun ? false,
+      enableGuestTproxy ? false,
     }:
     pkgs.writeShellScript "proxy-suite-core" ''
       set -euo pipefail
@@ -518,6 +519,16 @@ let
         "''${MITM_ARGS[@]}" \
         -f "$BACKEND_JQ_FILTER" \
         "${configFile}" > "$RUNTIME_DIR/config.json")
+      ${lib.optionalString enableGuestTproxy ''
+        (umask 077 && ${jq} \
+          --arg exit "$XRAY_SINGLE_PROXY_TAG" \
+          --argjson port ${toString proxyCfg.guestTproxyPort} \
+          --arg resolver ${lib.escapeShellArg proxyCfg.dns.remote.address} \
+          --argjson resolver_port ${toString proxyCfg.dns.remote.port} \
+          -f ${./script-blocks/xray-guest-tproxy.jq} \
+          "$RUNTIME_DIR/config.json" > "$RUNTIME_DIR/config.json.next")
+        mv "$RUNTIME_DIR/config.json.next" "$RUNTIME_DIR/config.json"
+      ''}
       ${lib.optionalString excludeServiceUserFromTun ''
         # proxy-suite's own daemons (the inbound XRay, replies to its clients included), and
         # OpenSSH's own user, stay out of the TUN; the uid is only known on this host.
@@ -665,6 +676,7 @@ let
   startSocks = mkStartScript {
     runtimeDir = "${constants.runtimeDir}/proxy-suite-socks";
     configFile = tproxyFile;
+    enableGuestTproxy = proxyCfg.guestTproxyPort != null;
     # Rootless hosts cannot set SO_MARK, and have no TProxy rules to escape anyway.
     routingMark = if constants.privileged then globalTproxy.proxyMark else null;
     enableLocalProxyAuth = localProxyAuthEnabled;

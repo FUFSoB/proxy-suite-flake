@@ -889,6 +889,7 @@ let
           strategy
           failback
           interval
+          fastestRepin
           ;
       }) proxyCfg.groups;
     in
