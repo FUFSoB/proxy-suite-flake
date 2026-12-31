@@ -281,7 +281,7 @@ class TuiTest(unittest.TestCase):
             self.units = {"proxy-suite-socks": "active", **self.units}
             app.action_reload()
             await self.settle(app, pilot)
-            self.assertEqual(app.shown, ["services", "doctor", "routing", "outbounds", "subs", "zapret"])
+            self.assertEqual(app.shown, ["services", "doctor", "routing", "probes", "outbounds", "subs", "zapret"])
 
             # Stopping socks asks first: it takes tun and tproxy down too.
             await pilot.press("up", "space")
@@ -398,7 +398,7 @@ class TuiTest(unittest.TestCase):
             self.assertEqual(self.ran.pop(), ["proxy", "rules", "matches", "bank", "set", "d.test"])
 
             # Outbounds: letter shortcuts; p pins, and on the pinned row unpins; nothing removes a declared one.
-            await pilot.press("right")
+            await pilot.press(str(app.shown.index("outbounds") + 1))
             await self.settle(app, pilot)
             # One load asks the backend what it dials once, however many readers need it.
             self.current.reset_mock()

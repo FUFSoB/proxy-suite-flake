@@ -2521,10 +2521,9 @@ def _socks_tls(host, port, listener, timeout=6):
     by domain, so the backend does the lookup - its DNS is part of what is tested.
     """
     import ssl
+    import struct
 
     proxy_host, proxy_port = listener
-    import ssl
-    import struct
 
     start = time.monotonic()
     try:

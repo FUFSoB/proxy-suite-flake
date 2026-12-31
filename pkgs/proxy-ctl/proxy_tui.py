@@ -55,7 +55,7 @@ def pack(items, width, gap="   "):
 
 GLOBAL_KEYS = [
     ("enter", "actions for the selected row; a click opens them too"),
-    ("← → ⇥", "switch tab; 1-8 jump to one"),
+    ("← → ⇥", "switch tab; 1-9 jump to one"),
     ("/", "filter the rows, e.g. list:learned; esc clears"),
     ("click", "a column heading sorts by it, again reverses, a third time unsorts"),
     ("paste", "a link in the clipboard is added to this tab"),
@@ -647,7 +647,7 @@ class MainScreen(Screen):
     BINDINGS = [
         Binding("left,shift+tab", "app.tab(-1)", priority=True),
         Binding("right,tab", "app.tab(1)", priority=True),
-        *(Binding(str(n), f"app.jump({n - 1})") for n in range(1, 9)),
+        *(Binding(str(n), f"app.jump({n - 1})") for n in range(1, 10)),
         Binding("enter", "app.menu", priority=True),
         Binding("question_mark", "app.help"),
         Binding("slash", "app.filter"),

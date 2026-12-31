@@ -1143,7 +1143,7 @@ TABS = [
                    when=ROW, fields=[Field("candidate", "Candidate", "empty: test every eligible candidate", optional=True, choices=lambda _: ctl._outbound_choices())], mode="dialog"),
             Action("s", "select a passing exit (sticky)…", lambda r, v, _: ["probes", "select", r["scope"], r["name"], *([v["candidate"]] if v["candidate"] else [])],
                    when=ROW, fields=[Field("candidate", "Candidate", "empty: keep the current exit if it passes, else try eligible exits", optional=True, choices=lambda _: ctl._outbound_choices())], mode="dialog"),
-            Action("r", "refresh its sticky selection", lambda r, *_: ["probes", "refresh", r["scope"], r["name"]], when=ROW, mode="dialog"),
+            Action("u", "refresh its sticky selection", lambda r, *_: ["probes", "refresh", r["scope"], r["name"]], when=ROW, mode="dialog"),
             Action("R", "refresh all saved policies", lambda r, *_: ["probes", "refresh"], mode="dialog"),
             Action("d", "remove its probe policy", lambda r, *_: ["probes", "rm", r["scope"], r["name"]], when=ROW, confirm=True),
         ],
@@ -1166,7 +1166,7 @@ TABS = [
             ),
             Action("p", "unpin it", lambda r, *_: ["proxy", "unpin", *_in_group(r)], when=lambda r: r["mark"] == "★"),
             Action(
-                "r",
+                "ctrl+r",
                 "re-test & re-pin the fastest",
                 lambda r, *_: ["proxy", "groups", "repin", r["parent"] or r["tag"], *(["--force"] if r.get("group") and r.get("mark") == "★" else [])],
                 when=lambda r: r["group"] or bool(r.get("parent")),
